@@ -1,0 +1,17 @@
+{
+  "owner": "example",
+  "ownerID": 100,
+  "servicePrefix": "org.example.orca",
+  "apps": [
+    {
+      "name": "DemoBot",
+      "bot": "00000000-0000-4000-8000-000000000001",
+      "slug": "example-demo-bot",
+      "client": "ExampleClient",
+      "id": 101,
+      "install": 102,
+      "enabled": false,
+      "legacyService": "org.example.local.signer"
+    }
+  ]
+}

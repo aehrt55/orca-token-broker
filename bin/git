@@ -1,0 +1,31 @@
+#!/usr/bin/python3 -I
+"""Scoped CLI routing for macOS Orca agents. Use only when enabled by the session."""
+from pathlib import Path
+import os, sys
+ROOT=Path(__file__).resolve().parent.parent
+def deny(s):
+    print("Orca GitHub: "+s,file=sys.stderr)
+    sys.exit(77)
+def native(path,args):
+    os.execv(path,[path,*args])
+tool=Path(sys.argv[0]).name
+args=sys.argv[1:]
+if tool not in ("git","gh"):deny("bad tool")
+real="/usr/bin/git" if tool=="git" else "/opt/homebrew/bin/gh"
+if not args or args[0] in ("--version","version","--help","-h"):
+    native(real,args)
+if tool=="git":
+    while len(args)>=2 and args[0]=="-C":
+        if args[1]:os.chdir(args[1])
+        args=args[2:]
+    if not args: native(real,args)
+    if args[0] in {"status","log","diff","diff-tree","diff-index","diff-files","show","show-ref","show-branch","add","commit","branch","checkout","switch","restore","rm","mv","tag","stash","blame","ls-files","ls-tree","cat-file","merge-base","merge","merge-tree","rebase","cherry-pick","bisect","reset","revert","clean","apply","am","format-patch","rev-list","rev-parse","describe","shortlog","config","init","worktree","check-ignore","check-attr","write-tree","read-tree","symbolic-ref","update-ref","update-index","for-each-ref","grep","archive","gc","count-objects","hash-object","name-rev","range-diff","reflog","sparse-checkout","var","verify-commit","verify-tag","fsck","interpret-trailers","check-ref-format","notes","pack-refs","whatchanged","version","help"}:
+        if args[0]=="archive" and any(x.startswith("--remote") for x in args):deny("remote archives unavailable")
+        native(real,args)
+    if args[0]=="remote" and (len(args)==1 or (args[1] in ("-v","--verbose","get-url","add","set-url","rename","remove","rm") and "-f" not in args and "--fetch" not in args)):
+        native(real,args)
+    if args[0] not in ("clone","fetch","pull","push","ls-remote"):deny("unsupported Git operation; personal credentials not used")
+if tool=="gh" and args[:2]==["auth","status"]:
+    if len(args)!=2:deny("no credential output")
+    native(str(ROOT/"bin/dispatch.py"),["whoami"])
+native(str(ROOT/"bin/dispatch.py"),[tool,*args])
