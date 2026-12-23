@@ -65,6 +65,7 @@ def run(ports, ca, mapping, expected):
     cmd = [
         "docker",
         "run",
+        "--pull=never",
         "--rm",
         "--network",
         "none",

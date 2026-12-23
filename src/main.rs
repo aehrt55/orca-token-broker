@@ -46,6 +46,22 @@ fn tail(ip: std::net::IpAddr) -> bool {
     }
     matches!(ip,std::net::IpAddr::V4(x) if x.octets()[0]==100 && (64..128).contains(&x.octets()[1]))
 }
+// Check the opened inode. A credential refresher can atomically replace
+// the pathname without a metadata/read race or following an unexpected link.
+fn private_file(p: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    ensure!(p.is_absolute(), "absolute secret path required");
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)?;
+    let m = f.metadata()?;
+    ensure!(
+        m.is_file() && m.mode() & 0o077 == 0 && [0, unsafe { libc::geteuid() }].contains(&m.uid()),
+        "unsafe secret file"
+    );
+    Ok(f)
+}
 fn config<T: serde::de::DeserializeOwned>() -> Result<T> {
     let p = PathBuf::from(env::var_os("GH_BROKER_CONFIG").context("missing GH_BROKER_CONFIG")?);
     ensure!(p.is_absolute(), "use absolute config path");

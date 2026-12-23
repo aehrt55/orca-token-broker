@@ -120,7 +120,9 @@ fn api(path: &str, method: &str) -> Result<(String, Permissions)> {
         _ => bail!("API method or route denied"),
     };
     let mut p = Permissions::from([(key, if method == "GET" { "read" } else { "write" })]);
-    if method == "PUT" && matches!(tail, ["contents", ".github", "workflows", ..]) {
+    if method == "PUT"
+        && matches!(tail, ["contents", dir, subdir, ..] if dir.eq_ignore_ascii_case(".github") && subdir.eq_ignore_ascii_case("workflows"))
+    {
         p.insert("workflows", "write");
     }
     Ok((repo(&full)?, p))
@@ -425,7 +427,12 @@ fn gh(args: &[String], origin: &str) -> Result<Plan> {
         let m = method.unwrap_or(if fields { "POST" } else { "GET" });
         let (r, p) = api(pos.first().context("missing API path")?, m)?;
         if m != "GET" {
-            command = "gh.api.write".into();
+            let resource = if p.contains_key("workflows") {
+                "workflows"
+            } else {
+                p.keys().next().context("missing API permission")?
+            };
+            command = format!("gh.api.write.{resource}");
         } else {
             // The deployed EKS read switch covers only these resources.
             let route = pos[0]

@@ -19,6 +19,8 @@ pub struct Authority {
     pub namespace: String,
     pub ca: PathBuf,
     pub token: PathBuf,
+    #[serde(default)]
+    pub node: Option<String>,
 }
 pub struct Lease {
     client: Client,
@@ -26,6 +28,7 @@ pub struct Lease {
     token: PathBuf,
     holder: String,
     renewed: Mutex<Option<Instant>>,
+    healthy: Mutex<Option<Instant>>,
 }
 impl Lease {
     pub fn new(c: &Authority, alias: &str) -> Result<Self> {
@@ -49,6 +52,9 @@ impl Lease {
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(reqwest::Certificate::from_pem(&fs::read(&c.ca)?)?);
         }
+        ensure!(c.token.is_absolute(), "absolute Lease token path required");
+        let node = c.node.as_deref().unwrap_or("broker");
+        ensure!(policy::atom(node) && node.len() <= 48, "invalid node label");
         Ok(Self {
             client: builder.build()?,
             url: format!(
@@ -56,7 +62,8 @@ impl Lease {
                 u, c.namespace
             ),
             token: c.token.clone(),
-            holder: wire::nonce()?,
+            holder: format!("{node}-{}", wire::nonce()?),
+            healthy: Mutex::new(None),
             renewed: Mutex::new(None),
         })
     }
@@ -66,16 +73,32 @@ impl Lease {
         } else {
             self.client.get(&self.url)
         };
-        let token = zeroize::Zeroizing::new(fs::read_to_string(&self.token)?);
+        let mut token = zeroize::Zeroizing::new(String::new());
+        private_file(&self.token)?
+            .take(65537)
+            .read_to_string(&mut token)?;
+        ensure!(
+            !token.trim().is_empty() && token.len() <= 65536,
+            "invalid Lease credential"
+        );
         let r = r.bearer_auth(token.trim()).send()?;
         ensure!(r.status() == 200, "lease unavailable");
         Ok(serde_json::from_slice(&read_limit(r, 1 << 20)?)?)
     }
-    fn fresh(&self) -> bool {
-        self.renewed
+    fn ready(&self) -> bool {
+        let limit = Duration::from_secs(if cfg!(feature = "lab") { 6 } else { 15 });
+        self.healthy
             .lock()
             .unwrap()
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(TTL / 2))
+            .is_some_and(|t| t.elapsed() < limit)
+    }
+    fn fresh(&self) -> bool {
+        self.ready()
+            && self
+                .renewed
+                .lock()
+                .unwrap()
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(TTL / 2))
     }
     pub fn confirm(&self) -> Result<()> {
         ensure!(
@@ -86,13 +109,46 @@ impl Lease {
         );
         Ok(())
     }
-    pub fn monitor(state: Arc<State>, alias: String) {
+    // Never hold a lease mutex during Keychain or HTTP work. A stuck health
+    // thread expires independently, and a failed check immediately fences us.
+    fn health(state: Arc<State>, alias: String) {
         let lease = &state.leases[&alias];
         let app = &state.apps[&alias];
-        let mut last = (String::new(), Instant::now());
-        let mut health: Option<Instant> = None;
+        let mut authenticated: Option<Instant> = None;
+        let refresh = Duration::from_secs(if cfg!(feature = "lab") { 4 } else { 60 });
         loop {
+            let start = Instant::now();
+            let ok = if authenticated.is_none_or(|t| t.elapsed() >= refresh) {
+                let result = state
+                    .github
+                    .authenticate(&state.settings, app, Duration::from_secs(3))
+                    .is_ok();
+                authenticated = result.then_some(start);
+                result
+            } else {
+                github::sign(&state.settings, app).is_ok()
+            };
+            if !ok {
+                authenticated = None;
+                eprintln!("app={alias} signing health unavailable");
+            }
+            *lease.healthy.lock().unwrap() = ok.then_some(start);
+            thread::sleep(Duration::from_secs(TTL / 4).saturating_sub(start.elapsed()));
+        }
+    }
+    pub fn monitor(state: Arc<State>, alias: String) {
+        let lease = &state.leases[&alias];
+        let mut last = (String::new(), Instant::now());
+        let check_state = state.clone();
+        let check_alias = alias.clone();
+        thread::spawn(move || Self::health(check_state, check_alias));
+        let mut previous = false;
+        loop {
+            let tick = Instant::now();
             let mut renew = || -> Result<bool> {
+                if !lease.ready() {
+                    return Ok(false);
+                }
                 let mut row = lease.call(None)?;
                 let version = row["metadata"]["resourceVersion"]
                     .as_str()
@@ -111,11 +167,8 @@ impl Lease {
                         return Ok(false);
                     }
                 }
-                if health.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-                    state.github.authenticate(&state.settings, app)?;
-                    health = Some(Instant::now());
-                } else {
-                    github::sign(&state.settings, app)?;
+                if !lease.ready() {
+                    return Ok(false);
                 }
                 let start = Instant::now();
                 // Kubernetes MicroTime requires six fractional digits.
@@ -132,21 +185,22 @@ impl Lease {
                 *lease.renewed.lock().unwrap() = Some(start);
                 Ok(true)
             };
-            let previous = lease.fresh();
+
             if !renew().unwrap_or_else(|_| {
                 eprintln!("app={alias} cross-machine lease or signing health unavailable");
                 false
             }) {
                 *lease.renewed.lock().unwrap() = None;
-                health = None;
             }
-            if previous != lease.fresh() {
+            let current = lease.fresh();
+            if previous != current {
                 eprintln!(
                     "app={alias} role={}",
-                    if lease.fresh() { "primary" } else { "standby" }
+                    if current { "primary" } else { "standby" }
                 );
             }
-            thread::sleep(Duration::from_secs(TTL / 4));
+            previous = current;
+            thread::sleep(Duration::from_secs(TTL / 4).saturating_sub(tick.elapsed()));
         }
     }
 }

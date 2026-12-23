@@ -30,7 +30,7 @@ APPS = [
     for i, name in enumerate(("michiru", "mare"), 1)
 ]
 REPO = "demo/project"
-ACCOUNT = {"login": "demo", "id": 99}
+ACCOUNT = {"login": "Demo", "id": 99}
 ROWS = [{"owner": ACCOUNT, "full_name": REPO}]
 
 
@@ -65,6 +65,13 @@ class Lab(http.server.BaseHTTPRequestHandler):
     lease_down = False
     bad_scope = False
     lose_delete = False
+    lose_proof = False
+    delete_attempts = 0
+    transient_delete = False
+    slow_health = False
+    started = threading.Event()
+    done = threading.Event()
+    rotated = threading.Event()
 
     def log_message(self, *_):
         pass
@@ -82,7 +89,10 @@ class Lab(http.server.BaseHTTPRequestHandler):
     def lease(self, payload):
         if self.lease_down:
             return self.reply(503)
-        assert self.headers["Authorization"] == "Bearer lab-only"
+        if self.headers["Authorization"] == "Bearer rotated":
+            self.rotated.set()
+        else:
+            assert self.headers["Authorization"] == "Bearer lab-only"
         with self.lock:
             row = self.leases.setdefault(
                 self.path, dict(metadata={"resourceVersion": "1"}, spec={})
@@ -126,6 +136,10 @@ class Lab(http.server.BaseHTTPRequestHandler):
                     f.name,
                     data=f"{h}.{c}".encode(),
                 )
+            if path == "/app" and self.slow_health and app["alias"] == "mare":
+                self.started.set()
+                time.sleep(2.4)
+                self.done.set()
             if path == "/app":
                 return self.reply(200, dict(app, owner=ACCOUNT))
             install = f"/app/installations/{app['install']}"
@@ -164,12 +178,18 @@ class Lab(http.server.BaseHTTPRequestHandler):
             assert t in self.tokens
             if path == "/installation/token":
                 assert self.command == "DELETE"
+                Lab.delete_attempts += 1
+                if self.transient_delete:
+                    Lab.transient_delete = False
+                    return self.reply(503)
                 if self.lose_delete:
                     return self.reply(503)
                 self.revoked.add(t)
                 return self.reply(204)
             assert path == "/installation/repositories"
             if t in self.revoked:
+                if self.lose_proof:
+                    return self.reply(503)
                 self.proofs.add(t)
                 return self.reply(401)
             return self.reply(200, dict(total_count=1, repositories=ROWS))
@@ -331,6 +351,8 @@ def configure(server):
     apps = write(ROOT / "apps", APPS)
     MAPPING = hashlib.sha256(Path(apps).read_bytes()).hexdigest()
     (ROOT / "token").write_text("lab-only")
+    (ROOT / "token").chmod(0o600)
+    (ROOT / "tls.key").chmod(0o600)
     addr = f"127.0.0.1:{server.server_port}"
     PORTS = [port(), port()]
     for tool in ("gh", "git"):
@@ -359,6 +381,8 @@ assert os.getcwd()=="/" and "GH_BROKER_APP" not in os.environ and "GITHUB_TOKEN"
 t=os.environ["GH_TOKEN"]
 assert os.environ["GH_REPO"]=="demo/project"
 if "leak" in sys.argv: print(t)
+if "one" in sys.argv:
+    with pathlib.Path(__file__).with_name("once").open("a") as f: f.write("write\n")
 if "interrupt" in sys.argv:
     with pathlib.Path(__file__).with_name("writes").open("a") as f: f.write("write\n")
 print(json.dumps([pathlib.Path(__file__).name, t.split("_")[1], sys.argv[1:]]),flush=True)
@@ -406,6 +430,7 @@ sys.exit(42 if "exit42" in sys.argv else 0)
                 lease=dict(
                     url="http://" + addr,
                     namespace="lab",
+                    node=name,
                     ca="",
                     token=str(ROOT / "token"),
                 ),
@@ -517,6 +542,27 @@ def test_git():
     git("-C", repo, "pull", "--ff-only")
     assert git("-C", repo, "status", "--porcelain") == b""
     assert b"gh-mini" in client("gh", "pr", "list", cwd=repo).stdout
+    # Divergent history forces pull to consult pull.rebase and create a merge.
+    (seed / "remote").write_text("remote change")
+    call(GIT, "-C", seed, "add", "remote", env=ENV)
+    call(GIT, "-C", seed, "commit", "-qm", "remote", env=ENV)
+    call(GIT, "-C", seed, "push", "-q", "origin", "main", env=ENV)
+    saved = ENV.copy()
+    try:
+        for name in saved:
+            if name.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_")):
+                del ENV[name]
+        (ROOT / ".gitconfig").write_text(
+            "[user]\nname = Global Author\nemail = global@example.invalid\nuseConfigOnly = true\n"
+            "[pull]\nrebase = false\n[credential]\nhelper = !exit 99\n[http]\nproxy = http://127.0.0.1:1\n")
+        git("-C", repo, "pull", "--no-edit", "origin", "main")
+        assert git("-C", repo, "log", "-1", "--format=%an/%ae/%cn/%ce").strip() == (
+            b"Global Author/global@example.invalid/Global Author/global@example.invalid")
+        assert len(git("-C", repo, "log", "-1", "--format=%P").split()) == 2
+    finally:
+        ENV.update(saved)
+        (ROOT / ".gitconfig").unlink(missing_ok = True)
+    print("PASS pull merge preserves global author and committer under transport isolation")
     print(
         "PASS native Git refs/SHA/upstream, SSH origin, dry-run, clone/fetch/pull, gh origin"
     )
@@ -552,6 +598,7 @@ def lost_receipt():
                     assert json.loads(r.read(n))["operation"]["tool"] == tool
                     r.read(o + e)
                     if tool == "probe":
+                        time.sleep(6.25)  # whois, Lease and TLS can exceed the old 6s budget
                         reply = json.dumps(
                             dict(status=0, role="primary", mime="", error="")
                         ).encode()
@@ -565,12 +612,41 @@ def lost_receipt():
             )
             task.result()
         assert b"receipt unknown" in res.stderr and len(Lab.grants) == before
-    print("PASS client never replays a write after lost reply")
+    print("PASS delayed Probe over 6s, client never replays a write after lost reply")
 
 
 def exercise():
-    mini = broker("mini")
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", PORTS[0]))
+        busy.listen()
+        mini = broker("mini")
+        assert b"gh-mini" in client("gh", "pr", "list", "-R", REPO, conf="mini").stdout
+        assert not Lab.leases
+
+    def listening():
+        try:
+            return wire(PORTS[0])["role"] in ("standby", "primary")
+        except ConnectionRefusedError:
+            return False
+
+    wait(listening)
+    print("PASS local broker survives delayed TCP bind without claiming a Lease")
     wait(lambda: all(wire(PORTS[0], app=a["alias"])["role"] == "primary" for a in APPS))
+    # Hold the next periodic GitHub call past the lab freshness window.
+    Lab.slow_health = True
+    assert Lab.started.wait(8)
+    key = "/apis/coordination.k8s.io/v1/namespaces/lab/leases/gh-broker-mare"
+    before = int(Lab.leases[key]["metadata"]["resourceVersion"])
+    assert Lab.done.wait(4)
+    Lab.slow_health = False
+    assert int(Lab.leases[key]["metadata"]["resourceVersion"]) >= before + 2
+    assert Lab.leases[key]["spec"]["holderIdentity"].startswith("mini-")
+    assert wire(PORTS[0], app="mare")["role"] == "primary"
+    (ROOT / "next").write_text("rotated")
+    (ROOT / "next").chmod(0o600)
+    (ROOT / "next").replace(ROOT / "token")
+    assert Lab.rotated.wait(3)
+    print("PASS Lease renewed during slow health check, hot credential replacement")
     broker("air")
     assert wire(PORTS[1])["role"] == "standby"
     assert wire(PORTS[0], mapping="bad")["error"]
@@ -591,9 +667,23 @@ def exercise():
     lost_receipt()
     view = ["gh", "pr", "view", "3", "-R", REPO]
     assert b"gh-air" in client(*view, conf="air").stdout
+    Lab.transient_delete = True
+    attempts, minted = Lab.delete_attempts, len(Lab.tokens)
+    client("gh", "pr", "create", "--head", "one", "-R", REPO)
+    assert Lab.delete_attempts == attempts + 2 and len(Lab.tokens) == minted + 1
+    assert Lab.proofs == set(Lab.tokens)
+    assert (ROOT / "once").read_text() == "write\n"
+    print("PASS transient DELETE retried, one grant and verified 401")
     # Test installation under a path containing spaces, without profile changes.
     staged = ROOT / "staged worker"
     call(deploy / "stage", BIN, staged, env=ENV)
+    assert staged.stat().st_mode & 0o777 == 0o700
+    if os.geteuid() == 0:
+        shared = ROOT / "shared"
+        call(deploy / "stage", "--shared", BIN, shared, env=ENV)
+        for item in (shared, shared / "bin", shared / "worker", shared / "gh-broker"):
+            assert item.stat().st_mode & 0o777 == 0o755
+        print("PASS root staging for non-root worker")
     out = call(
         staged / "worker",
         ROOT / "pod",
@@ -729,11 +819,20 @@ def exercise():
     print(
         "PASS crashed broker restarts as standby, verify mode denies write before mint"
     )
+    attempts = Lab.delete_attempts
     Lab.lose_delete = True
     assert b"revocation unconfirmed" in client(*view, code=77).stderr
     assert len(Lab.tokens) == len(Lab.proofs) + 1
+    assert Lab.delete_attempts == attempts + 3
     assert "UNCONFIRMED" in (ROOT / "log").read_text()
-    print("PASS unconfirmed revocation withholds output")
+    Lab.lose_delete = False
+    Lab.lose_proof = True
+    attempts = Lab.delete_attempts
+    result = client(*view, code=77)
+    assert b"revocation unconfirmed" in result.stderr and not result.stdout
+    assert Lab.delete_attempts == attempts + 3
+    assert len(Lab.revoked) == len(Lab.proofs) + 1
+    print("PASS failed DELETE or successful DELETE without 401 withholds output")
 
 
 with tempfile.TemporaryDirectory(

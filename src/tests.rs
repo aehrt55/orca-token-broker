@@ -87,7 +87,7 @@ fn operation_permissions() {
         gh("api repos/demo/project/pulls -f title=foo")
             .unwrap()
             .command,
-        "gh.api.write"
+        "gh.api.write.pull_requests"
     );
     assert_eq!(
         gh("api repos/demo/project/contents/.github/workflows/demo.yml -X PUT --input -")
@@ -195,4 +195,32 @@ fn production_network_boundary() {
         assert!(!tail(ip.parse().unwrap()));
     }
     assert!(tail("100.64.1.10".parse().unwrap()));
+}
+
+#[test]
+fn separate_api_resources() {
+    for (path, kind) in [
+        ("contents/.GitHub/WORKFLOWS/ci.yml", "workflows"),
+        ("contents/test", "contents"),
+        ("actions/secrets/NAME", "secrets"),
+    ] {
+        let plan = gh(&format!("api repos/demo/project/{path} -X PUT --input -")).unwrap();
+        assert_eq!(plan.command, format!("gh.api.write.{kind}"));
+        assert_eq!(plan.permissions[kind], "write");
+    }
+}
+#[test]
+fn private_file_permissions() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir_in(env::current_dir().unwrap().join("target")).unwrap();
+    let file = dir.path().join("secret");
+    fs::write(&file, "synthetic").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(private_file(&file).is_err());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(private_file(&file).is_ok());
+    let link = dir.path().join("link");
+    symlink(&file, &link).unwrap();
+    assert!(private_file(&link).is_err());
+    assert!(private_file(Path::new("relative")).is_err());
 }

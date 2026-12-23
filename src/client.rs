@@ -81,7 +81,7 @@ impl Client {
                 Ok(StreamOwned::new(connection, tcp))
             };
             let probe = self.request(Operation::Probe)?;
-            if !connect(6)
+            if !connect(10)
                 .and_then(|s| exchange(s, &probe, &[]))
                 .is_ok_and(|r| r.0.role == "primary")
             {

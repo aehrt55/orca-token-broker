@@ -69,12 +69,23 @@ pub fn run(c: &Client, args: Vec<String>) -> Result<i32> {
         .tempdir_in(&c.scratch)?;
     symlink(env::current_exe()?, dir.path().join("git-remote-https"))?;
     clean(&mut git);
+    // The outer pull performs local merge/rebase and must resolve the same
+    // identity and pull preferences as other worktree commands. The inner
+    // transport always gets clean(), including an isolated global config.
+    if command(&args) == "pull" {
+        if let Some(path) = env::var_os("GIT_CONFIG_GLOBAL") {
+            git.env("GIT_CONFIG_GLOBAL", path);
+        } else {
+            git.env_remove("GIT_CONFIG_GLOBAL");
+        }
+    }
     git.env("GIT_EXEC_PATH", dir.path())
         .env("GIT_ALLOW_PROTOCOL", "https");
     let config = [
         ("url.https://github.com/.insteadOf", "git@github.com:"),
         ("url.https://github.com/.insteadOf", "ssh://git@github.com/"),
         ("credential.helper", ""),
+        ("http.proxy", ""),
         ("http.extraHeader", ""),
         ("http.followRedirects", "false"),
         ("fetch.recurseSubmodules", "false"),
@@ -98,9 +109,14 @@ fn relay(
     c: &Client,
     r: &mut Request,
     prefix: &str,
+    nonce: &str,
     repo: &str,
     sent: &mut bool,
 ) -> Result<Response<std::io::Cursor<Vec<u8>>>> {
+    ensure!(
+        header(r, "X-Broker-Session")? == nonce,
+        "wrong local session"
+    );
     let route = r
         .url()
         .strip_prefix(prefix)
@@ -164,7 +180,8 @@ pub fn helper(args: Vec<String>) -> Result<i32> {
     let repo = policy::repo(url)?;
     let server =
         Server::http("127.0.0.1:0").map_err(|_| anyhow::anyhow!("local transport unavailable"))?;
-    let prefix = format!("/{}/{repo}.git/", wire::nonce()?);
+    let nonce = wire::nonce()?;
+    let prefix = format!("/{repo}.git/");
     let target = format!(
         "http://{}{}",
         server.server_addr(),
@@ -172,32 +189,43 @@ pub fn helper(args: Vec<String>) -> Result<i32> {
     );
     let mut inner = official(&c.git)?;
     clean(&mut inner);
-    inner.env("GIT_ALLOW_PROTOCOL", "http").args([
-        "-c",
-        "credential.helper=",
-        "-c",
-        "http.proxy=",
-        "-c",
-        "http.extraHeader=",
-        "-c",
-        "http.followRedirects=false",
-        "-c",
-        "http.postBuffer=33554433",
-        "-c",
-        "http.extraHeader=Connection: close",
-        "-c",
-        &format!("remote.{remote}.proxy="),
-        "remote-http",
-        remote,
-        &target,
-    ]);
+    inner
+        .env("HOME", "/var/empty")
+        .env_remove("XDG_CONFIG_HOME");
+    inner
+        .env("GIT_ALLOW_PROTOCOL", "http")
+        .env(
+            "BROKER_SESSION_HEADER",
+            format!("X-Broker-Session: {nonce}"),
+        )
+        .args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "http.proxy=",
+            "-c",
+            "http.extraHeader=",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "http.postBuffer=33554433",
+            "-c",
+            "http.extraHeader=Connection: close",
+            "-c",
+            &format!("remote.{remote}.proxy="),
+            "--config-env=http.extraHeader=BROKER_SESSION_HEADER",
+            "remote-http",
+            remote,
+            &target,
+        ]);
     thread::spawn(move || {
         let mut sent = false;
         for mut r in server.incoming_requests() {
-            let response = relay(&c, &mut r, &prefix, &repo, &mut sent).unwrap_or_else(|e| {
-                eprintln!("gh-broker: {e}");
-                Response::from_data(UNKNOWN.as_bytes()).with_status_code(502)
-            });
+            let response =
+                relay(&c, &mut r, &prefix, &nonce, &repo, &mut sent).unwrap_or_else(|e| {
+                    eprintln!("gh-broker: {e}");
+                    Response::from_data(UNKNOWN.as_bytes()).with_status_code(502)
+                });
             let _ = r.respond(response);
         }
     });

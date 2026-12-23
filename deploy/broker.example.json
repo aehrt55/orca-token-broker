@@ -8,7 +8,10 @@
     "git.read": true, "git.push": true, "git.push.workflows": false,
     "gh.repo.view": true, "gh.pr.list": true, "gh.pr.view": true,
     "gh.pr.diff": true, "gh.pr.checks": true, "gh.pr.create": true,
-    "gh.api": true, "gh.api.extended": false, "gh.api.write": false
+    "gh.api": true, "gh.api.extended": false,
+    "gh.api.write.issues": false, "gh.api.write.pull_requests": false,
+    "gh.api.write.actions": false, "gh.api.write.actions_variables": false,
+    "gh.api.write.contents": false, "gh.api.write.workflows": false, "gh.api.write.secrets": false
   },
   "local_commands": {"gh.issue.list": true, "gh.pr.comment": false},
   "verify": true,
@@ -21,7 +24,7 @@
   "tag": "tag:eks-worker",
   "lease": {
     "url": "https://kubernetes.example.invalid",
-    "namespace": "broker",
+    "namespace": "broker", "node": "mini",
     "ca": "/opt/gh-broker/settings/kubernetes-ca.pem",
     "token": "/opt/gh-broker/settings/lease-token"
   }

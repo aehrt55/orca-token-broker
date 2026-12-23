@@ -84,6 +84,8 @@ impl State {
             tail(s.listen.ip()) && s.listen.port() >= 1024 && s.tag.starts_with("tag:"),
             "invalid listener"
         );
+        #[cfg(all(target_os = "macos", not(feature = "lab")))]
+        github::check_signature(&s.access_group)?;
         official(&s.gh)?;
         official(&s.tailscale)?;
         for r in &s.repos {
@@ -256,6 +258,62 @@ impl State {
         wire::send(conn, &h, &o, &e)
     }
 }
+struct Permit(Arc<AtomicUsize>);
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn transient(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        Interrupted
+            | WouldBlock
+            | ConnectionAborted
+            | ConnectionReset
+            | AddrNotAvailable
+            | AddrInUse
+            | TimedOut
+    ) || matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ENFILE
+                | libc::EMFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::ENETDOWN
+                | libc::EPROTO
+        )
+    )
+}
+
+fn bind<T>(mut open: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut delay = Duration::from_millis(50);
+    loop {
+        match open() {
+            Err(e) if transient(&e) => {
+                eprintln!("listener bind delayed ({:?})", e.kind());
+                thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+            result => return result,
+        }
+    }
+}
+fn accept<T>(mut next: impl FnMut() -> std::io::Result<T>) -> T {
+    loop {
+        match next() {
+            Ok(connection) => return connection,
+            Err(e) => {
+                eprintln!("listener accept failed ({:?})", e.kind());
+                thread::sleep(Duration::from_millis(if transient(&e) { 50 } else { 1000 }));
+            }
+        }
+    }
+}
+
 fn dispatch(count: &Arc<AtomicUsize>, f: impl FnOnce() -> Result<()> + Send + 'static) {
     if count
         .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
@@ -265,13 +323,18 @@ fn dispatch(count: &Arc<AtomicUsize>, f: impl FnOnce() -> Result<()> + Send + 's
     {
         return;
     }
-    let count = count.clone();
-    thread::spawn(move || {
-        if f().is_err() {
-            eprintln!("connection rejected or interrupted");
-        }
-        count.fetch_sub(1, Ordering::SeqCst);
-    });
+    let permit = Permit(count.clone());
+    if thread::Builder::new()
+        .spawn(move || {
+            let _permit = permit;
+            if f().is_err() {
+                eprintln!("connection rejected or interrupted");
+            }
+        })
+        .is_err()
+    {
+        eprintln!("connection worker unavailable");
+    }
 }
 pub fn serve(settings: Settings) -> Result<i32> {
     // No core dumps, sockets private even during bind.
@@ -296,10 +359,9 @@ pub fn serve(settings: Settings) -> Result<i32> {
             .with_no_client_auth()
             .with_single_cert(
                 CertificateDer::pem_file_iter(&s.cert)?.collect::<std::result::Result<_, _>>()?,
-                PrivateKeyDer::from_pem_file(&s.tls_key)?,
+                PrivateKeyDer::from_pem_reader(private_file(&s.tls_key)?)?,
             )?,
     );
-    let tcp = TcpListener::bind(s.listen)?;
     let dir = fs::symlink_metadata(s.socket.parent().context("socket path")?)?;
     ensure!(
         s.socket.is_absolute()
@@ -328,17 +390,14 @@ pub fn serve(settings: Settings) -> Result<i32> {
         );
         fs::remove_file(&s.socket)?;
     }
-    let unix = UnixListener::bind(&s.socket)?;
+    let unix = bind(|| UnixListener::bind(&s.socket))?;
     fs::set_permissions(&s.socket, fs::Permissions::from_mode(0o600))?;
-    for alias in state.apps.keys().cloned() {
-        let state = state.clone();
-        thread::spawn(move || Lease::monitor(state, alias));
-    }
     let timeout = Some(Duration::from_secs(30));
     let local = state.clone();
     thread::spawn(move || {
         let limit = Arc::new(AtomicUsize::new(0));
-        for conn in unix.incoming().flatten() {
+        loop {
+            let (conn, _) = accept(|| unix.accept());
             let state = local.clone();
             dispatch(&limit, move || {
                 conn.set_read_timeout(timeout)?;
@@ -347,9 +406,16 @@ pub fn serve(settings: Settings) -> Result<i32> {
             });
         }
     });
+    // Serve local work while waiting for the Tailnet interface. A node
+    // without a listening TCP socket cannot acquire or renew a lease.
+    let tcp = bind(|| TcpListener::bind(s.listen))?;
+    for alias in state.apps.keys().cloned() {
+        let state = state.clone();
+        thread::spawn(move || Lease::monitor(state, alias));
+    }
     let limit = Arc::new(AtomicUsize::new(0));
-    for stream in tcp.incoming() {
-        let conn = stream?;
+    loop {
+        let (conn, _) = accept(|| tcp.accept());
         let state = state.clone();
         let tls = tls.clone();
         dispatch(&limit, move || {
@@ -361,5 +427,40 @@ pub fn serve(settings: Settings) -> Result<i32> {
             state.exchange(stream, Some(peer))
         });
     }
-    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn listener_recovers() {
+        let mut n = 0;
+        let result = bind(|| {
+            n += 1;
+            if n == 1 {
+                Err(std::io::ErrorKind::AddrNotAvailable.into())
+            } else {
+                Ok(3)
+            }
+        })
+        .unwrap();
+        assert_eq!(result, 3);
+        assert!(bind::<()>(|| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        let mut errors = [libc::EMFILE, libc::ECONNABORTED, libc::ECONNRESET].into_iter();
+        assert_eq!(
+            accept(|| errors
+                .next()
+                .map_or(Ok(7), |e| Err(std::io::Error::from_raw_os_error(e)))),
+            7
+        );
+    }
+    #[test]
+    fn permit_returned_on_unwind() {
+        let n = Arc::new(AtomicUsize::new(1));
+        let _ = std::panic::catch_unwind(|| {
+            let _permit = Permit(n.clone());
+            panic!("test unwind")
+        });
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+    }
 }

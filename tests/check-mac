@@ -1,0 +1,19 @@
+#!/bin/bash
+set -eu
+umask 077
+dir=$(mktemp -d "$1/signing.XXXXXX")
+trap 'rm -rf "$dir"' EXIT
+/usr/bin/xcrun clang -fobjc-arc -framework Foundation -framework Security \
+  -framework LocalAuthentication tests/security.m -o "$dir/validation"
+"$dir/validation"
+python3 -IB deploy/package-mac.py --adhoc --team ABCDEFGHIJ \
+  --bundle org.example.broker "$dir/Test.app"
+# The unbundled release must stop at its signature gate. The next check
+# also rejects this deliberately relative gh path before any key lookup.
+sed 's|/opt/homebrew/bin/gh|not-an-executable|' deploy/broker.example.json > "$dir/test.json"
+status=0
+GH_BROKER_CONFIG="$dir/test.json" target/aarch64-apple-darwin/release/gh-broker broker \
+    2>"$dir/error" || status=$?
+test "$status" -eq 77
+grep -q 'missing or unsafe Broker signature or entitlements' "$dir/error"
+echo "PASS unbundled release refuses startup before Keychain lookup"

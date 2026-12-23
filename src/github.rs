@@ -13,60 +13,57 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use wait_timeout::ChildExt;
 use wire::{Operation, Output, Reply};
 use zeroize::Zeroizing;
-#[cfg(all(target_os = "macos", feature = "lab"))]
-use {core_foundation as _, security_framework_sys as _};
-
 #[cfg(all(target_os = "macos", not(feature = "lab")))]
-fn key(s: &Settings, a: &App) -> Result<Zeroizing<Vec<u8>>> {
-    use core_foundation::{
-        base::{CFType, TCFType},
-        boolean::CFBoolean,
-        data::CFData,
-        dictionary::CFDictionary,
-        string::{CFString, CFStringRef},
-    };
-    use security_framework_sys::{
-        access_control::kSecAttrAccessibleWhenUnlocked, item::*, keychain_item::SecItemCopyMatching,
-    };
+mod mac {
+    use super::*;
+    use std::ffi::{CString, c_char};
     unsafe extern "C" {
-        static kSecAttrAccessible: CFStringRef;
+        fn broker_signature(group: *const c_char) -> i32;
+        fn broker_read_key(
+            group: *const c_char,
+            service: *const c_char,
+            account: *const c_char,
+            out: *mut u8,
+            capacity: usize,
+        ) -> usize;
     }
-    // Security owns these constants. CopyMatching returns a retained CFData on
-    // success for the single generic-password data query below.
-    unsafe {
-        let k = |x| CFString::wrap_under_get_rule(x);
-        let v = |x| CFString::new(x).into_CFType();
-        let yes = CFBoolean::true_value().into_CFType();
-        let q = CFDictionary::from_CFType_pairs(&[
-            (k(kSecClass), k(kSecClassGenericPassword).into_CFType()),
-            (k(kSecAttrAccessGroup), v(&s.access_group)),
-            (
-                k(kSecAttrService),
-                v(&format!("{}.signing.v3", s.service_prefix)),
-            ),
-            (k(kSecAttrAccount), v(&format!("{}.{}", a.slug, a.id))),
-            (
-                k(kSecUseAuthenticationUI),
-                k(kSecUseAuthenticationUISkip).into_CFType(),
-            ),
-            (k(kSecUseDataProtectionKeychain), yes.clone()),
-            (k(kSecAttrSynchronizable), yes.clone()),
-            (
-                k(kSecAttrAccessible),
-                k(kSecAttrAccessibleWhenUnlocked).into_CFType(),
-            ),
-            (k(kSecReturnData), yes),
-        ]);
-        let mut result = std::ptr::null();
-        let rc = SecItemCopyMatching(q.as_concrete_TypeRef(), &mut result);
-        ensure!(rc == 0 && !result.is_null(), "keychain unavailable");
-        let data = CFType::wrap_under_create_rule(result)
-            .downcast::<CFData>()
-            .context("key format")?;
-        ensure!(data.bytes().len() <= 16384, "key size");
-        Ok(Zeroizing::new(data.bytes().to_vec()))
+    pub fn check(group: &str) -> Result<()> {
+        let group = CString::new(group)?;
+        // SAFETY: the bridge borrows the NUL-terminated string only for this call.
+        ensure!(
+            unsafe { broker_signature(group.as_ptr()) } == 1,
+            "missing or unsafe Broker signature or entitlements"
+        );
+        Ok(())
+    }
+    pub(super) fn key(s: &Settings, a: &App) -> Result<Zeroizing<Vec<u8>>> {
+        let group = CString::new(s.access_group.as_str())?;
+        let service = CString::new(format!("{}.signing.v3", s.service_prefix))?;
+        let account = CString::new(format!("{}.{}", a.slug, a.id))?;
+        let mut der = Zeroizing::new(vec![0; 16384]);
+        // SAFETY: input strings and the exclusively borrowed output buffer stay
+        // alive across the synchronous call. The bridge checks the capacity.
+        let size = unsafe {
+            broker_read_key(
+                group.as_ptr(),
+                service.as_ptr(),
+                account.as_ptr(),
+                der.as_mut_ptr(),
+                der.len(),
+            )
+        };
+        ensure!(
+            (1..=der.len()).contains(&size),
+            "Keychain unavailable or unexpected attributes"
+        );
+        der.truncate(size);
+        Ok(der)
     }
 }
+#[cfg(all(target_os = "macos", not(feature = "lab")))]
+pub use mac::check as check_signature;
+#[cfg(all(target_os = "macos", not(feature = "lab")))]
+use mac::key;
 #[cfg(feature = "lab")]
 fn key(s: &Settings, a: &App) -> Result<Zeroizing<Vec<u8>>> {
     Ok(Zeroizing::new(fs::read(
@@ -160,19 +157,34 @@ impl Github {
     fn get(&self, path: &str, t: &str) -> Result<Value> {
         json_response(self.api(reqwest::Method::GET, path, t).send()?, 200)
     }
-    pub fn authenticate(&self, s: &Settings, a: &App) -> Result<Zeroizing<String>> {
+    pub fn authenticate(
+        &self,
+        s: &Settings,
+        a: &App,
+        timeout: Duration,
+    ) -> Result<Zeroizing<String>> {
         let jwt = sign(s, a)?;
-        let who = self.get("/app", &jwt)?;
+        let read = |path: &str| {
+            json_response(
+                self.api(reqwest::Method::GET, path, &jwt)
+                    .timeout(timeout)
+                    .send()?,
+                200,
+            )
+        };
+        let who = read("/app")?;
         ensure!(
             who["id"] == a.id && who["slug"] == a.slug && who["owner"]["id"] == s.owner_id,
             "app mismatch"
         );
-        let i = self.get(&format!("/app/installations/{}", a.install), &jwt)?;
+        let i = read(&format!("/app/installations/{}", a.install))?;
         ensure!(
             i["id"] == a.install
                 && i["app_id"] == a.id
                 && i["account"]["id"] == s.owner_id
-                && i["account"]["login"] == s.owner
+                && i["account"]["login"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&s.owner))
                 && i.get("suspended_at") == Some(&Value::Null),
             "installation mismatch"
         );
@@ -213,16 +225,19 @@ impl Github {
         check(&scope["repositories"])
     }
     fn revoke(&self, t: &str) -> Result<()> {
-        // Even a lost DELETE receipt can be resolved by the read-only check.
-        let _ = self
-            .api(reqwest::Method::DELETE, "/installation/token", t)
-            .send();
+        // Only token cleanup is retried. A lost DELETE response may already
+        // mean success, so require positive proof before another attempt.
         for n in 0..3 {
             if n != 0 {
                 thread::sleep(Duration::from_millis(400));
             }
+            let _ = self
+                .api(reqwest::Method::DELETE, "/installation/token", t)
+                .timeout(Duration::from_secs(3))
+                .send();
             if self
                 .api(reqwest::Method::GET, "/installation/repositories", t)
+                .timeout(Duration::from_secs(3))
                 .send()
                 .is_ok_and(|r| r.status() == 401)
             {
@@ -240,7 +255,7 @@ impl Github {
         data: Vec<u8>,
         fence: impl Fn() -> Result<()>,
     ) -> Result<Output> {
-        let jwt = self.authenticate(s, a)?;
+        let jwt = self.authenticate(s, a, Duration::from_secs(30))?;
         let name = p.repo.split_once('/').context("repo")?.1;
         let mut grant = json_response(
             self.api(
