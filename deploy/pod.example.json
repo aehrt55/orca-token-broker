@@ -1,0 +1,7 @@
+{
+  "git": "/usr/bin/git", "gh": "/usr/bin/gh",
+  "scratch": "/home/worker/.cache/gh-broker",
+  "mapping": "534ee017df2162875172acaf92ddbab00aa11bda178db9330884b6fd4ecfed17",
+  "brokers": ["100.64.1.10:8743", "100.64.1.11:8743"],
+  "ca": "/opt/gh-broker/settings/broker-ca.pem"
+}

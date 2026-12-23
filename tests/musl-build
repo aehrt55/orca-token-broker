@@ -1,0 +1,23 @@
+#!/bin/bash
+# Cross-build on macOS using Zig 0.14.1 for ring's C/assembly and Rust's own linker.
+set -eu
+cd "$(dirname "$0")/.."
+if [[ $# -lt 1 || ! -d "$1" ]]; then
+    echo "usage: tests/musl-build SCRATCH [lab]" >&2
+    exit 2
+fi
+scratch=$(cd "$1" && pwd -P)
+export ZIG_BIN=${ZIG_BIN:-$(command -v zig)}
+test -x "$ZIG_BIN"
+export ZIG_GLOBAL_CACHE_DIR="$scratch/zig-cache" ZIG_LOCAL_CACHE_DIR="$scratch/zig-local"
+export CC_aarch64_unknown_linux_musl="$PWD/tests/aarch64-cc"
+export CC_x86_64_unknown_linux_musl="$PWD/tests/x86_64-cc"
+export AR_x86_64_unknown_linux_musl="$PWD/tests/zig-ar"
+export AR_aarch64_unknown_linux_musl="$PWD/tests/zig-ar"
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+case "${2-}" in
+  lab) cargo build --locked --features lab --target aarch64-unknown-linux-musl ;;
+  "") cargo build --release --locked --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl ;;
+  *) exit 2 ;;
+esac

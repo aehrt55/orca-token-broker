@@ -1,0 +1,28 @@
+{
+  "owner": "example", "owner_id": 123,
+  "service_prefix": "org.example.gh", "access_group": "AAAAAAAAAA.org.example.gh",
+  "apps": "/opt/gh-broker/settings/apps.json",
+  "mapping": "534ee017df2162875172acaf92ddbab00aa11bda178db9330884b6fd4ecfed17",
+  "repos": ["example/demo"],
+  "commands": {
+    "git.read": true, "git.push": true, "git.push.workflows": false,
+    "gh.repo.view": true, "gh.pr.list": true, "gh.pr.view": true,
+    "gh.pr.diff": true, "gh.pr.checks": true, "gh.pr.create": true,
+    "gh.api": true, "gh.api.extended": false, "gh.api.write": false
+  },
+  "local_commands": {"gh.issue.list": true, "gh.pr.comment": false},
+  "verify": true,
+  "gh": "/opt/homebrew/bin/gh",
+  "socket": "/opt/gh-broker/run/broker.sock",
+  "listen": "100.64.1.10:8743",
+  "cert": "/opt/gh-broker/settings/node.pem",
+  "tls_key": "/opt/gh-broker/settings/node.key",
+  "tailscale": "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+  "tag": "tag:eks-worker",
+  "lease": {
+    "url": "https://kubernetes.example.invalid",
+    "namespace": "broker",
+    "ca": "/opt/gh-broker/settings/kubernetes-ca.pem",
+    "token": "/opt/gh-broker/settings/lease-token"
+  }
+}

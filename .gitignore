@@ -27,3 +27,5 @@ signing.json
 *.local.*
 *.zip
 *.dmg
+
+/target/

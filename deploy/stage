@@ -1,0 +1,15 @@
+#!/bin/sh
+# Stage only in a new, versioned path. No profile changes or live switches.
+set -eu
+umask 077
+test "$#" -eq 2 || { echo "usage: stage BINARY /absolute/new-version" >&2; exit 77; }
+case "$2" in /*) ;; *) exit 77 ;; esac
+test -f "$1" && test -x "$1" || exit 77
+mkdir "$2"
+mkdir "$2/bin"
+cp "$1" "$2/gh-broker"
+cp "$(dirname "$0")/worker" "$2/worker"
+chmod 700 "$2/gh-broker" "$2/worker"
+ln -s ../gh-broker "$2/bin/gh"
+ln -s ../gh-broker "$2/bin/git"
+"$2/gh-broker" --help

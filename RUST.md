@@ -1,0 +1,65 @@
+# Rust 版 GitHub App Broker
+
+這是獨立建置的候選版。現有 Swift、Mac 入口與 EKS v2 可並存。先做隔離驗收，再評估[切換與回退](deploy/OPERATIONS.md)。尚未簽署正式 App、安裝服務或變更網路。
+
+## 可重跑的驗證
+
+從本倉庫根目錄執行。用 Rust 1.100.1、rustfmt、Clippy、Python 3.11+、OpenSSL 3 或 4、官方 Git（含 `git http-backend`）和 gh。Mac 使用 `/usr/bin/git`、`/opt/homebrew/bin/gh`。Linux 測試使用 `/usr/bin/git`、`/usr/bin/gh`。`scratch` 要是可寫、可執行且路徑夠短的既有目錄，讓 Unix socket 連檔名不超過 103 bytes。範例用外接碟。不要對正式 Broker 送測試請求。
+
+```sh
+scratch=/Volumes/湯圓真可愛/claude-scratch/clones
+cargo build --release --locked --target aarch64-apple-darwin
+tests/check-rust "$scratch"
+```
+
+完整跨平台重跑需要 arm64 Docker、Zig 0.14.1（在 PATH 或設 `ZIG_BIN`）與 Rust Linux 標準函式庫。Docker build 只讀 Dockerfile。測試會用 `--network none` 和記憶體檔案系統，結束即刪除容器。測試映像留給下次重跑，確認不再使用時可刪除。
+
+```sh
+rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
+docker build -t gh-broker-lab - < tests/Lab.Dockerfile
+tests/check-rust "$scratch" gh-broker-lab
+tests/musl-build "$PWD/target"
+file target/*/release/gh-broker
+shasum -a 256 target/*/release/gh-broker
+```
+
+`tests/check-rust` 跑格式、兩種編譯選項的 Clippy 和單元測試，以及 `tests/rust_lab.py`。加上映像名稱會另外跑完整 Linux arm64 整合測試，再由同一個斷網容器的兩個 worker 經加密通道連 Mac 測試程序。`tests/pod_lab.py` 僅將 TLS 位元組送往兩個指定的測試埠。這個容器只取得測試 client、公開 CA 和測試腳本，沒有 App 檔案或 Lease 認證。
+
+- `lab` 編譯選項只允許 loopback，使用臨時 DER、TLS 測試證書、模擬 whois、GitHub API、Lease 以及可觀測 argv 和二進位串流的 gh 替身。OpenSSL 驗證真正的 RS256 簽章。官方 gh 執行版本檢查，官方 Git 與本機 bare repo 透過 smart HTTP 操作。所有 push 都只到該 bare repo。
+- 涵蓋模式優先序、同一 Pod 多 App 並行、錯誤別名和對應、命令與 repo 拒絕、PR 本文、退出碼 42、權限錯誤、偽造輸出含權杖、撤銷後 401 和撤銷未確認。測試包含原生 SHA、上游、多 ref、淺 clone、dry-run、gzip 和大小限制。
+- 驗證 standby Unix socket、失去簽章、撤銷 Pod tag、Lease 失聯、測試 primary 終止與恢復、寫入回執中斷。網路測試核對隔離 Grants 範例與應用層拒絕。正式 Tailnet 的合併規則、實際 SSH／Orca 可達性、Keychain 簽章權限和 GitHub 授權另有上線前檢查。
+- **只部署不含 `lab` 的 release。** 正常 macOS 建置只讀同步 Keychain。正常 Linux 建置只支援 client。兩種建置都不讀 Orca 狀態。
+
+## 呼叫方式
+
+`GH_BROKER_CONFIG` 指向絕對路徑的 JSON 檔案，持有人須為自己或 root，拒絕群組及其他使用者可寫、symlink 和未知欄位。設定目錄、二進位與所有參照檔案均須受部署者保護。明確 `broker` 或 `client` 優先於 `GH_BROKER_MODE`。Mode 不選 App。`gh-broker broker whoami` 沒有實作，查 GitHub 權限用單庫唯讀請求。
+
+```sh
+GH_BROKER_CONFIG="$settings/broker.json" "$version/gh-broker" broker
+GH_BROKER_CONFIG="$settings/pod.json" GH_BROKER_APP=mare \
+  "$version/gh-broker" client gh pr list -R example/demo
+"$version/worker" "$settings/mac.json" michiru gh api repos/example/demo
+"$version/worker" "$settings/pod.json" mare git ls-remote https://github.com/example/demo.git HEAD
+```
+
+`deploy/stage` 只建立新的版本目錄。`worker` 是每次啟動程序的入口。它清掉繼承的個人 GitHub 權杖，設定指定的別名、client、設定路徑與該版本的 PATH，最後 exec worker。子程序繼承。禁止將別名設成 Pod 預設值或寫進共用 shell、工作區。個人 shell 繼續使用原登入與 PATH。
+
+## 命令與資料範圍
+
+| 路徑 | 處理方式 |
+| --- | --- |
+| 本機 Git | 直接執行設定的官方 Git，保留本機作者及工作樹。關閉隱式網路傳輸和 lazy fetch。 |
+| clone、ls-remote、fetch、pull、push | client 在私有暫存目錄提供同一 Rust 執行檔的 `git-remote-https` 入口。只有內層官方 remote-http 連一次性 loopback 路徑。HTTPS 或 GitHub SSH 樣式的遠端均經 Broker 到固定的 GitHub HTTPS。Git 自行處理 pack、refs、lease、upstream 與輸出。 |
+| gh | `--version`、根層 help 在 client 使用隔離設定。其他已核准操作由 Broker 在 `/` 執行絕對路徑的官方 gh，僅傳入乾淨環境、`GH_REPO` 和本次 `GH_TOKEN`。程式依原 argv 執行，回傳獨立 stdout、stderr 和退出碼。 |
+| 檔案與 stdin | `--body-file`、`-F`（PR／issue 本文）和 API `--input` 的檔案由 client 讀取並改成 `-`。原本的 `-` 直接傳 stdin。secret／variable set 使用 stdin。Broker 不接受 worker 指定的 Mac 檔案路徑。 |
+| 政策 | `repos` 為小寫完整 repo 白名單。`commands` 依操作核准，`local_commands` 只覆寫本機 Unix socket。預設拒絕。`verify: true` 允許原生推送廣告查詢，拒絕 receive-pack POST 和所有要求寫入權限的 gh 操作。未指定基底、分支或 ref 規則。 |
+
+[命令解析與權限](src/policy.rs) 以已部署 EKS v2 的 `git.read`、`git.push`、`gh.repo.view`、`gh.pr.list/view/diff/checks/create` 和單庫讀取 `gh.api` 為基線。PR create 需先推送並明示 `--head` 或 `-H`。Mac 其他操作可依部署逐項打開，例如 `gh.pr.comment`、`gh.pr.review`、`gh.pr.merge`、`gh.issue.list`、`gh.run.view`、`gh.workflow.run`、`gh.secret.set`。額外 API 讀取與寫入分別使用 `gh.api.extended`、`gh.api.write`，路徑與方法也須通過檢查。修改 Actions workflow 的 push 需部署另開 `git.push.workflows` 並在該次呼叫設定 `ORCA_GH_WORKFLOWS=1` 或 `MARX_GH_WORKFLOWS=1`。
+
+請使用明確的 repo、PR 編號或 GitHub PR URL。沒有顯式 repo 時，client 取 origin。Broker 不會複製 checkout。需要工作樹的自動推斷、互動編輯、外掛、gh-stack、gh auth、LFS、遞迴 submodule 和跨庫操作不在這條路徑。既有專用流程保留原入口。stdin、Git request 與解壓後資料各限 32 MiB，回覆總限 64 MiB，argv 等標頭限 128 KiB。回覆在撤銷查驗後一次送出。單次 gh 限 180 秒，無即時互動。Broker 拒絕或無法確認成功時回 77，Git 會自行解讀 transport 錯誤並回傳原生狀態。
+
+## 信任範圍
+
+Broker 依實際請求重新推導單庫權限，以 ring 產生短效 RS256 JWT，核對 App、安裝、帳號與停權狀態。向 [GitHub 安裝權杖 API](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) 要求單庫、指定權限，查回權限、期限與唯一 repo。Git 只轉送四種固定 smart HTTP 路徑，禁重新導向。權杖只進 Broker 的 GitHub HTTPS 請求或該次官方 gh。輸出若含該權杖或其 Basic 認證字串即拒絕。每次取得權杖都會嘗試[撤銷](https://docs.github.com/en/rest/apps/installations#revoke-an-installation-access-token)，包含權限錯誤和子程序失敗。確認 401 後方可回傳結果。
+
+受信任的服務帳號、部署檔案與官方二進位是前提。同一 UID 的惡意程序、工作樹 hook 或保管 Mac 遭接管，均超出這層保護。被核准的 Pod 可選清單中任一 App。切斷網路不會撤回已受理的動作。服務被強制終止或 GitHub 發證時回應丟失，可能留下尚未過期的權杖。遇到不明寫入一律先查回。

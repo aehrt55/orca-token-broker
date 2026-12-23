@@ -1,0 +1,11 @@
+#!/bin/bash
+set -eu
+arch=${0##*/}
+arch=${arch%-cc}
+opts=()
+for flag; do
+    if [[ "$flag" != "--target=$arch-unknown-linux-musl" ]]; then
+        opts+=("$flag")
+    fi
+done
+exec "$ZIG_BIN" cc -target "$arch-linux-musl" "${opts[@]}"

@@ -1,0 +1,14 @@
+{
+  "tagOwners": {
+    "tag:gh-broker": ["autogroup:admin"],
+    "tag:eks-worker": ["autogroup:admin"],
+    "tag:eks-withdrawn": ["autogroup:admin"]
+  },
+  "grants": [
+    {"src":["tag:eks-worker"],"dst":["tag:gh-broker"],"ip":["tcp:8743"]}
+  ],
+  "tests": [
+    {"src":"tag:eks-worker","proto":"tcp","accept":["tag:gh-broker:8743"],"deny":["tag:gh-broker:22","tag:gh-broker:9000"]},
+    {"src":"tag:eks-withdrawn","proto":"tcp","deny":["tag:gh-broker:8743","tag:gh-broker:22","tag:gh-broker:9000"]}
+  ]
+}

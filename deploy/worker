@@ -1,0 +1,15 @@
+#!/bin/sh
+# Invoke once per worker. This file is executed, never sourced.
+set -eu
+if [ "$#" -lt 3 ]; then
+    echo "usage: worker /absolute/client.json APP COMMAND [ARGS...]" >&2
+    exit 77
+fi
+case "$1" in /*) ;; *) exit 77 ;; esac
+case "$2" in ""|*[!a-z0-9-]*) exit 77 ;; esac
+root=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+test -x "$root/bin/git" && test -x "$root/bin/gh" || exit 77
+unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST GH_REPO GIT_EXEC_PATH
+export GH_BROKER_MODE=client GH_BROKER_CONFIG="$1" GH_BROKER_APP="$2" PATH="$root/bin:$PATH"
+shift 2
+exec "$@"
