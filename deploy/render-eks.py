@@ -21,16 +21,8 @@ def render(source, cluster, out):
     for node, anchor in anchors.items():
         checks["validate_target"](t, node)
         checks["validate_arn"](t, "trust-anchor", anchor)
-    ns = t["namespace"]
-    role = "gh-broker-election"
-    rbac = "rbac.authorization.k8s.io"
-    leases = ["gh-broker-" + a for a in t["aliases"]]
+    groups = []
     files = {"target.json": t}
-    objects = [dict(kind="Lease", apiVersion="coordination.k8s.io/v1",
-                    metadata=dict(namespace=ns, name=n)) for n in leases]
-    objects.append(dict(kind="Role", apiVersion=rbac + "/v1", metadata=dict(namespace=ns, name=role),
-                        rules=[dict(apiGroups=["coordination.k8s.io"], resources=["leases"],
-                                    verbs=["get", "update"], resourceNames=leases)]))
     for node, anchor in anchors.items():
         name = checks["machine_name"](t, node)
         files["node-" + node + ".json"] = dict(node=node, subject=name, group=name, anchor=anchor,
@@ -40,11 +32,9 @@ def render(source, cluster, out):
             Action=["sts:AssumeRole", "sts:SetSourceIdentity", "sts:TagSession"],
             Condition=dict(ArnEquals={"aws:SourceArn": anchor}, StringEquals={
                 "aws:SourceAccount": t["account"], "aws:PrincipalTag/x509Subject/CN": name}))])
-        objects.append(dict(kind="RoleBinding", apiVersion=rbac + "/v1",
-                            metadata=dict(namespace=ns, name=name),
-                            roleRef=dict(apiGroup=rbac, kind="Role", name=role),
-                            subjects=[dict(apiGroup=rbac, kind="Group", name=name)]))
-    files["election.json"] = dict(kind="List", apiVersion="v1", items=objects)
+        groups.append(name)
+    # Helm is the sole installer of the namespaced election objects.
+    files["election.values.json"] = dict(aliases=t["aliases"], groups=sorted(groups))
     out.mkdir(mode=0o700)
     for name, data in files.items():
         (out / name).write_text(json.dumps(data, indent=2) + "\n")

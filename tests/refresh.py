@@ -131,14 +131,12 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as tmp, \
         assert subprocess.run(command, input=json.dumps(dict(cluster=data)).encode(),
                               capture_output=True).returncode != 0 and not out.exists()
     subprocess.run(command, input=json.dumps(dict(cluster=sample)).encode(), check=True)
-    items = json.loads((out / "election.json").read_bytes())["items"]
-    assert all(obj["metadata"]["namespace"] == example["namespace"] for obj in items)
-    assert [obj["kind"] for obj in items] == ["Lease", "Lease", "Role", "RoleBinding", "RoleBinding"]
-    names = ["gh-broker-" + alias for alias in example["aliases"]]
-    assert [obj["metadata"]["name"] for obj in items[:2]] == names
-    assert items[2]["rules"] == [dict(apiGroups=["coordination.k8s.io"], resources=["leases"],
-                                      verbs=["get", "update"], resourceNames=names)]
-    assert len({obj["subjects"][0]["name"] for obj in items[3:]}) == 2
+    values = json.loads((out / "election.values.json").read_bytes())
+    groups = [json.loads((out / ("node-" + n + ".json")).read_bytes())["group"]
+              for n in example["anchors"]]
+    assert len(set(groups)) == 2
+    assert values == dict(aliases=example["aliases"], groups=sorted(groups))
+    assert not (out / "election.json").exists()
     long = dict(example, cluster="My_Cluster" + "x" * 90)
     data = dict(sample, name=long["cluster"], arn="arn:aws:eks:{region}:{account}:cluster/{cluster}".format(**long))
     runpy.run_path(deploy / "render-eks.py")["render"](long, data, home / "long")

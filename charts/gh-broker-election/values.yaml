@@ -1,0 +1,4 @@
+# Replace the example alias with the complete App list before installing.
+aliases: [example]
+# Existing, dedicated EKS access-entry groups. No grants by default.
+groups: []

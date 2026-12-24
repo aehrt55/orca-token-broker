@@ -1,0 +1,39 @@
+name: Publish Broker election chart
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    if: startsWith(github.event.release.tag_name, 'gh-broker-election-v') && !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: v4.2.0
+      - name: Check tag, lint and package public files
+        run: deploy/package-chart "$RUNNER_TEMP/chart" "$GITHUB_REF_NAME"
+      - name: Push chart to the repository package
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HELM_REGISTRY_CONFIG="$RUNNER_TEMP/ghcr.json"
+          printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          unset GITHUB_TOKEN
+          trap 'helm registry logout ghcr.io' EXIT
+          repo="oci://ghcr.io/${GITHUB_REPOSITORY,,}"
+          version="${GITHUB_REF_NAME#gh-broker-election-v}"
+          if helm show chart "$repo/gh-broker-election" --version "$version" >/dev/null 2>&1; then
+            echo "Chart version already exists. Check the published digest before proceeding." >&2
+            exit 1
+          fi
+          helm push "$RUNNER_TEMP"/chart/*.tgz "$repo"

@@ -1,0 +1,5 @@
+apiVersion: v2
+name: gh-broker-election
+description: Namespaced Lease election and RBAC for external GitHub App Brokers
+type: application
+version: 0.1.0

@@ -1,6 +1,6 @@
 # Rust 版 GitHub App Broker
 
-這是獨立建置的候選版。現有 Swift、Mac 入口與 EKS v2 可並存。自備 EKS 可依[部署指南](deploy/EKS.md)準備選主與授權，再依[兩機操作手冊](deploy/DECISION.md)設定短效身分及人工換證。先做隔離驗收，再評估[切換與回退](deploy/OPERATIONS.md)。尚未簽署正式 App、安裝服務或變更網路。
+這是獨立建置的候選版。現有 Swift、Mac 入口與 EKS v2 可並存。自備 EKS 可依[部署指南](deploy/EKS.md)準備選主與授權，用[Helm Chart](deploy/CHART.md)安裝選主資源，再依[兩機操作手冊](deploy/DECISION.md)設定短效身分及人工換證。先做隔離驗收，再評估[切換與回退](deploy/OPERATIONS.md)。尚未簽署正式 App、安裝服務或變更網路。
 
 ## 可重跑的驗證
 
