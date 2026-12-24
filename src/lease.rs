@@ -1,6 +1,7 @@
 //! A pre-created Kubernetes Lease per alias. Only the Macs can get/update it.
 //! Takeover uses elapsed time observing one resourceVersion, never a peer clock.
 use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use broker::State;
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
@@ -15,26 +16,66 @@ const TTL: u64 = if cfg!(feature = "lab") { 4 } else { 20 };
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Authority {
-    pub url: String,
-    pub namespace: String,
-    pub ca: PathBuf,
-    pub token: PathBuf,
-    #[serde(default)]
-    pub node: Option<String>,
+    target: PathBuf,
+    token: PathBuf,
+    node: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    cluster: String,
+    region: String,
+    account: String,
+    url: String,
+    namespace: String,
+    ca: String,
+    pub aliases: Vec<String>,
+}
+
+impl Authority {
+    pub fn load(&self) -> Result<(Target, String)> {
+        let raw = read_limit(private_file(&self.target)?, 64 << 10)?;
+        let target: Target = serde_json::from_slice(&raw)?;
+        ensure!(
+            policy::atom(&target.cluster)
+                && policy::atom(&target.region)
+                && target.account.len() == 12
+                && target.account.bytes().all(|v| v.is_ascii_digit())
+                && policy::atom(&self.node)
+                && self.node.len() <= 48,
+            "invalid EKS deployment"
+        );
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(&raw);
+        digest.update(&[0]);
+        digest.update(self.node.as_bytes());
+        let binding = digest
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok((target, binding))
+    }
 }
 pub struct Lease {
     client: Client,
     url: String,
     token: PathBuf,
     holder: String,
+    binding: String,
     renewed: Mutex<Option<Instant>>,
     healthy: Mutex<Option<Instant>>,
 }
 impl Lease {
-    pub fn new(c: &Authority, alias: &str) -> Result<Self> {
+    pub fn new(local: &Authority, c: &Target, binding: &str, alias: &str) -> Result<Self> {
         let u = reqwest::Url::parse(&c.url)?;
         ensure!(
             u.path() == "/"
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.host_str().is_some()
                 && u.query().is_none()
                 && u.fragment().is_none()
                 && policy::atom(&c.namespace),
@@ -50,18 +91,21 @@ impl Lease {
             ensure!(u.scheme() == "https", "TLS required");
             builder = builder
                 .tls_built_in_root_certs(false)
-                .add_root_certificate(reqwest::Certificate::from_pem(&fs::read(&c.ca)?)?);
+                .add_root_certificate(reqwest::Certificate::from_pem(&STANDARD.decode(&c.ca)?)?);
         }
-        ensure!(c.token.is_absolute(), "absolute Lease token path required");
-        let node = c.node.as_deref().unwrap_or("broker");
-        ensure!(policy::atom(node) && node.len() <= 48, "invalid node label");
+        ensure!(
+            local.token.is_absolute(),
+            "absolute Lease token path required"
+        );
+        let node = &local.node;
         Ok(Self {
             client: builder.build()?,
             url: format!(
                 "{}apis/coordination.k8s.io/v1/namespaces/{}/leases/gh-broker-{alias}",
                 u, c.namespace
             ),
-            token: c.token.clone(),
+            token: local.token.clone(),
+            binding: binding.to_owned(),
             holder: format!("{node}-{}", wire::nonce()?),
             healthy: Mutex::new(None),
             renewed: Mutex::new(None),
@@ -75,8 +119,10 @@ impl Lease {
         };
         let mut token = zeroize::Zeroizing::new(String::new());
         private_file(&self.token)?
-            .take(65537)
+            .take(65602)
             .read_to_string(&mut token)?;
+        let (binding, token) = token.split_once('\n').context("unbound Lease token")?;
+        ensure!(binding == self.binding, "different Lease target or node");
         ensure!(
             !token.trim().is_empty() && token.len() <= 65536,
             "invalid Lease credential"

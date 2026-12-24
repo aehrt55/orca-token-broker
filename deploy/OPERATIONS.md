@@ -2,11 +2,10 @@
 
 以下步驟只供核准窗口使用。現在可以先跑 [離線驗收](../RUST.md)。請保留原啟動器與認證設定，候選版不覆寫舊服務。第一版不讀派工、不保存回執、不提供 whoami，也沒有 Pod 與 App 的對照表。
 
-## 先決定跨機選主方式
+## 每個 App 獨立選主
 
-先讀[給 Xin 的決策單](DECISION.md)，含替代方案、最小 RBAC 與輪替方式。候選版由兩台 Mac 競爭每個 App 各自的 [Kubernetes Lease](https://kubernetes.io/docs/concepts/architecture/leases/)。**上線前需要 owner 同意 Mac 持有只能讀寫指定 Lease 的短效服務身分，並確認兩台 Mac 都有獨立的 API 網路路徑。** 只有雙機互探時，兩機無法區分對方離線與彼此網路分區。若不接受這個依賴，保留現役，可改評估既有的強一致租約服務，或只由維運者手動切換主機。不可各自推測自己有權寫入。
+由部署者按[自備 EKS 指南](EKS.md)或自己的 IaC 預建 [Kubernetes Lease](https://kubernetes.io/docs/concepts/architecture/leases/)，再分別完成[兩機預檢、人工換證與短效授權](DECISION.md)。驗收前先核對兩機的目標檔摘要相同、獨立網路路徑可用，各有自己的最小授權。不要給 worker 這個 Role、kubeconfig 或 Lease token。
 
-- 在專用 namespace 一次建立 [空 Lease 與最小 Role](leases.example.yaml)。只將 Role 綁定兩台 Mac 各自的短效身分，透過本機受保護檔案輪替 bearer token。不要給 worker 這個 Role、kubeconfig 或 Lease token。兩機必須指向同一叢集與 namespace。不可把空 Lease 當成定期套用的部署範本。
 - 以 [resourceVersion 條件更新](https://kubernetes.io/docs/reference/using-api/api-concepts/#updates-to-existing-resources) 仲裁。首次通過本機簽章與 GitHub App／installation 驗證且更新成功的程序為 primary。每 5 秒獨立續租及檢查簽章，每 60 秒複驗 GitHub（每次讀取最多 3 秒）。健康結果失敗或逾 15 秒即失效，每筆操作仍獨立驗證。連續觀察到同一版本 20 秒才可接手。最後成功續約距今達 10 秒、讀取或更新失敗就停止跨機接單。送往 GitHub 前重查 holder。租約控制新請求，無法中止已送出的操作。
 - 兩端各有固定 Tailnet IP，對通過來源檢查的 client 用 TLS 1.3 探測回報每個別名的 primary／standby。client 按設定清單從頭探測（TCP 連線 3 秒，Probe 單次讀取 10 秒），另開新連線送一次操作。原主恢復不搶回有效租約。只有本機 socket 跳過租約。選定的 App 不可簽署時不會換成另一個別名。
 - 失去其中一台的路由但它仍能續租時，受影響 client 會停止操作。兩台都無法連 API 時僅有本機路徑可用。隔離測試將租期縮成 4 秒。
@@ -14,7 +13,7 @@
 ## 版本與設定
 
 1. 確認審查過的 commit、各平台 release SHA-256、測試紀錄和回退負責人。記錄舊 launcher 的絕對路徑、參數、版本、Grants 版本和啟動設定。先在新目錄安裝，避免更動個人 PATH、shell 初始化、現有 LaunchAgent 或 Pod 全域環境。
-2. 將 [App 清單](apps.example.json) 的示例換成既有公開 App 身分。由同一份檔案發布到兩台 Mac，`shasum -a 256 apps.json` 的小寫摘要填入兩份 Broker 與所有 client 的 `mapping`。client 不持有清單。每次更新需同步換版，摘要不同會被拒絕。將兩機 `lease.node` 分別填為 `mini`、`air`，便於辨識持有人。各 Mac 的 [broker 設定](broker.example.json) 指向自己的絕對路徑、IP、TLS 憑證與私鑰。每台使用不同伺服器金鑰，SAN 須包含對應的 Tailnet IPv4。client 只持有專用公開 CA。[Mac](mac.example.json) 使用本機 socket，[Pod](pod.example.json) 使用遠端清單。Mac 需要跨機時明確改用遠端版設定，避免在本機失敗時自動轉投。
+2. 將 [App 清單](apps.example.json) 的示例換成既有公開 App 身分。由同一份檔案發布到兩台 Mac，`shasum -a 256 apps.json` 的小寫摘要填入兩份 Broker 與所有 client 的 `mapping`。client 不持有清單。每次更新需同步換版，摘要不同會被拒絕。將兩機 `lease.node` 分別填為各自 `identity.json` 的 `node`，便於辨識持有人。各 Mac 的 [broker 設定](broker.example.json) 指向自己的絕對路徑、IP、TLS 憑證與私鑰。每台使用不同伺服器金鑰，SAN 須包含對應的 Tailnet IPv4。client 只持有專用公開 CA。[Mac](mac.example.json) 使用本機 socket，[Pod](pod.example.json) 使用遠端清單。Mac 需要跨機時明確改用遠端版設定，避免在本機失敗時自動轉投。
 3. macOS 由原簽署團隊完成 App 包裝、描述檔與正式簽章，核對 `codesign --verify --strict` 和 `codesign -d --entitlements - --xml`。僅保留既有專用 Keychain access group，禁用 get-task-allow。先用隔離身分驗證。正式版沿用 [CloudKey.swift](../src/CloudKey.swift) 的同步、解鎖時可讀 generic password，service 為 `<service_prefix>.signing.v3`，account 為 `<slug>.<id>`。不提供原始私鑰匯出、命令列匯入或 login keychain 自動回退。若只有原本 v2 login 項目，須由本人另行核准既有登錄流程。在此之前拒絕上線。
 4. Broker 只用受信任的服務帳號啟動。設定和憑證目錄 0700、檔案 0600，路徑的祖先不可由 worker 寫入。run 目錄由該帳號持有且 0700，socket 為 0600。Git 暫存目錄需可執行，Mac 指向核准外接碟。官方 git、gh、tailscale 用絕對路徑。檢查 `/var/empty/gh-broker-blank` 不存在。勿把使用者提供的設定當成服務設定。
 5. 合併[最小 Grants 範例](tailnet.example.json)前先取得兩台 Mac 實際 Orca 管理埠，將測試用 9000 替換為所有實際埠。確認 worker Pod 有獨立 Tailscale 節點身分，`tailscale whois --json IP:PORT` 會回報預期 `Node.Tags`。若來源只剩共享閘道，停止。依 [Tailscale Grants 合併規則](https://tailscale.com/docs/reference/syntax/grants) 檢查完整 policy 內其他 tag、ACL、萬用網段、subnet router、SSH 及其他通道。只有核准 tag 到兩台 Mac 的指定 Broker TCP 埠可達。不得配置 Pod 可用的 Mac SSH、Orca 配對或雙向控制。先在測試 tailnet 跑完整 policy 內建測試，再由管理者核准套用。移除授權時也要移除 tag，兩台皆確認。

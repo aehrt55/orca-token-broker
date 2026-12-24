@@ -1,0 +1,11 @@
+{
+  "cluster": "orchard-dev",
+  "region": "eu-west-1",
+  "account": "123456789012",
+  "namespace": "orchard-election",
+  "aliases": ["michiru", "mare"],
+  "anchors": {
+    "north": "arn:aws:rolesanywhere:eu-west-1:123456789012:trust-anchor/11111111-aaaa-0000-9999-aaaaaaaaaaaa",
+    "south": "arn:aws:rolesanywhere:eu-west-1:123456789012:trust-anchor/22222222-aaaa-0000-9999-aaaaaaaaaaaa"
+  }
+}

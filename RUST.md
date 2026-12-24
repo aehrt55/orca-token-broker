@@ -1,13 +1,13 @@
 # Rust 版 GitHub App Broker
 
-這是獨立建置的候選版。現有 Swift、Mac 入口與 EKS v2 可並存。選主方案與 EKS 授權仍待[決策](deploy/DECISION.md)。先做隔離驗收，再評估[切換與回退](deploy/OPERATIONS.md)。尚未簽署正式 App、安裝服務或變更網路。
+這是獨立建置的候選版。現有 Swift、Mac 入口與 EKS v2 可並存。自備 EKS 可依[部署指南](deploy/EKS.md)準備選主與授權，再依[兩機操作手冊](deploy/DECISION.md)設定短效身分及人工換證。先做隔離驗收，再評估[切換與回退](deploy/OPERATIONS.md)。尚未簽署正式 App、安裝服務或變更網路。
 
 ## 可重跑的驗證
 
-從本倉庫根目錄執行。用 Rust 1.100.1、rustfmt、Clippy、Python 3.11+、OpenSSL 3 或 4、官方 Git 2.31+（含 `git http-backend`）和 gh。Mac 使用 `/usr/bin/git`、`/opt/homebrew/bin/gh`。Linux 測試使用 `/usr/bin/git`、`/usr/bin/gh`。`scratch` 要是可寫、可執行且路徑夠短的既有目錄，讓 Unix socket 連檔名不超過 103 bytes。範例用外接碟。不要對正式 Broker 送測試請求。
+從本倉庫根目錄執行。用 Rust 1.100.1、rustfmt、Clippy、Python 3.11+、OpenSSL 3 或 4、官方 Git 2.31+（含 `git http-backend`）和 gh。Mac 使用 `/usr/bin/git`、`/opt/homebrew/bin/gh`。Linux 測試使用 `/usr/bin/git`、`/usr/bin/gh`。可用 `LAB_GIT` 與 `LAB_GH` 指定本機測試用的官方絕對路徑。`scratch` 要是可寫、可執行且路徑夠短的既有目錄，讓 Unix socket 連檔名不超過 103 bytes。可用自備外接碟，在下方填入實際路徑。不要對正式 Broker 送測試請求。
 
 ```sh
-scratch=/Volumes/湯圓真可愛/claude-scratch/clones
+scratch=/absolute/short/scratch
 cargo build --release --locked --target aarch64-apple-darwin
 tests/check-rust "$scratch"
 ```
@@ -23,7 +23,7 @@ file target/*/release/gh-broker
 shasum -a 256 target/*/release/gh-broker
 ```
 
-`tests/check-rust` 跑格式、兩種編譯選項的 Clippy 和單元測試，合成描述檔、EKS 憑證輪替，以及 `tests/rust_lab.py`。Mac 額外跑 `tests/check-mac`，以測試字典核對執行期簽章、entitlement 和 Keychain 屬性，再產出臨時 ad hoc App，離線驗證封裝與實際簽入的 entitlement 後刪除。此簽章不能用於 Broker。加上映像名稱會另外跑完整 Linux arm64 整合測試，再由同一個斷網容器的兩個 worker 經加密通道連 Mac 測試程序。`tests/pod_lab.py` 僅將 TLS 位元組送往兩個指定的測試埠。這個容器只取得測試 client、公開 CA 和測試腳本，沒有 App 檔案或 Lease 認證。
+`tests/check-rust` 跑格式、兩種編譯選項的 Clippy 和單元測試，合成描述檔、獨立 EKS 設定渲染、部署錯配拒絕、真實測試 CA 葉憑證更新與模擬 EKS 授權輪替，以及 `tests/rust_lab.py`。Mac 額外跑 `tests/check-mac`，以測試字典核對執行期簽章、entitlement 和 Keychain 屬性，再產出臨時 ad hoc App，離線驗證封裝與實際簽入的 entitlement 後刪除。此簽章不能用於 Broker。加上映像名稱會另外跑完整 Linux arm64 整合測試，再由同一個斷網容器的兩個 worker 經加密通道連 Mac 測試程序。`tests/pod_lab.py` 僅將 TLS 位元組送往兩個指定的測試埠。這個容器只取得測試 client、公開 CA 和測試腳本，沒有 App 檔案或 Lease 認證。
 
 - `lab` 編譯選項只允許 loopback，使用臨時 DER、TLS 測試證書、模擬 whois、GitHub API、Lease 以及可觀測 argv 和二進位串流的 gh 替身。OpenSSL 驗證真正的 RS256 簽章。官方 gh 執行版本檢查，官方 Git 與本機 bare repo 透過 smart HTTP 操作。所有 push 都只到該 bare repo。
 - 涵蓋模式優先序、同一 Pod 多 App 並行、錯誤別名和對應、命令與 repo 拒絕、PR 本文、退出碼 42、權限錯誤、偽造輸出含權杖、暫時撤銷失敗後的 401 和持續撤銷失敗。測試包含原生 SHA、上游、多 ref、淺 clone、dry-run、gzip 和大小限制。

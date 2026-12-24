@@ -99,6 +99,7 @@ impl State {
         let digest: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         ensure!(s.mapping == digest, "app mapping mismatch");
         let mut apps = BTreeMap::new();
+        let (target, binding) = s.lease.load()?;
         let mut leases = BTreeMap::new();
         let mut ids = HashSet::new();
         let mut installs = HashSet::new();
@@ -120,10 +121,18 @@ impl State {
                     && slugs.insert(a.slug.clone()),
                 "invalid or duplicate App"
             );
-            leases.insert(a.alias.clone(), Lease::new(&s.lease, &a.alias)?);
+            leases.insert(
+                a.alias.clone(),
+                Lease::new(&s.lease, &target, &binding, &a.alias)?,
+            );
             ensure!(apps.insert(a.alias.clone(), a).is_none(), "duplicate alias");
         }
-        ensure!(!apps.is_empty(), "no Apps configured");
+        ensure!(
+            !apps.is_empty()
+                && apps.len() == target.aliases.len()
+                && apps.keys().all(|k| target.aliases.contains(k)),
+            "Lease and App aliases must match"
+        );
         Ok(Self {
             github: Github::new(&s)?,
             settings: s,

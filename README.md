@@ -1,6 +1,6 @@
 # Orca Token Broker
 
-[新版 Rust CLI](RUST.md) 提供 macOS Broker、Linux／macOS client 與隔離驗收。部署前先讀[主備、網路邊界和回退計畫](deploy/OPERATIONS.md)。兩版分開建置。下文為既有 Swift 版。
+[新版 Rust CLI](RUST.md) 提供 macOS Broker、Linux／macOS client 與隔離驗收。可先讀[自備 EKS 部署指南](deploy/EKS.md)和[主備、網路邊界和回退計畫](deploy/OPERATIONS.md)。兩版分開建置。下文為既有 Swift 版。
 
 在 macOS 上，讓 Orca 的本機協調者與受派工作程序用 GitHub App 執行 Git 與 GitHub CLI 指令。每次操作只申請一個儲存庫所需的權限，同一次派工可以依序操作不同儲存庫。
 

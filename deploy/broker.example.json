@@ -23,9 +23,8 @@
   "tailscale": "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
   "tag": "tag:eks-worker",
   "lease": {
-    "url": "https://kubernetes.example.invalid",
-    "namespace": "broker", "node": "mini",
-    "ca": "/opt/gh-broker/settings/kubernetes-ca.pem",
-    "token": "/opt/gh-broker/settings/lease-token"
+    "target": "/opt/gh-broker/settings/target.json",
+    "node": "mini",
+    "token": "/opt/gh-broker/private/lease-token"
   }
 }

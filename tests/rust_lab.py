@@ -22,9 +22,9 @@ import time
 from pathlib import Path
 
 BIN = Path(sys.argv[1]).resolve()
-GIT = "/usr/bin/git"
+GIT = os.getenv("LAB_GIT", "/usr/bin/git")
 OPENSSL = shutil.which("openssl")
-GH = "/opt/homebrew/bin/gh" if sys.platform == "darwin" else "/usr/bin/gh"
+GH = os.getenv("LAB_GH", "/opt/homebrew/bin/gh" if sys.platform == "darwin" else "/usr/bin/gh")
 APPS = [
     dict(id=i, install=i + 10, slug=f"demo-{name}", alias=name, client=f"client{i}")
     for i, name in enumerate(("michiru", "mare"), 1)
@@ -264,6 +264,12 @@ def client(*args, app="michiru", conf="pod", code=0, data=b"", cwd=None, managed
     return res
 
 
+def bound_token(path, node, token, extra=b""):
+    digest = hashlib.sha256((ROOT / "target").read_bytes() + extra + b"\0" + node.encode()).hexdigest()
+    path.write_text(digest + chr(10) + token)
+    path.chmod(0o600)
+
+
 def configure(server):
     global CTX, MAPPING, PORTS
     for a in APPS:
@@ -350,8 +356,6 @@ def configure(server):
     CTX = ssl.create_default_context(cafile=str(ROOT / "ca"))
     apps = write(ROOT / "apps", APPS)
     MAPPING = hashlib.sha256(Path(apps).read_bytes()).hexdigest()
-    (ROOT / "token").write_text("lab-only")
-    (ROOT / "token").chmod(0o600)
     (ROOT / "tls.key").chmod(0o600)
     addr = f"127.0.0.1:{server.server_port}"
     PORTS = [port(), port()]
@@ -373,7 +377,12 @@ print(json.dumps({"Node":{"Tags":[] if pathlib.Path(__file__).with_name("revoked
             brokers=[f"127.0.0.1:{p}" for p in PORTS],
         ),
     )
+    write(ROOT / "target", dict(url="http://" + addr, namespace="lab", ca="",
+                                cluster="isolated", region="local", account="123456789012",
+                                aliases=[a["alias"] for a in APPS]))
+    (ROOT / "target").chmod(0o600)
     for name, p in zip(("mini", "air"), PORTS):
+        bound_token(ROOT / (name + ".token"), name, "lab-only")
         gh = script(
             ROOT / f"gh-{name}",
             r"""import json,os,pathlib,sys
@@ -428,11 +437,9 @@ sys.exit(42 if "exit42" in sys.argv else 0)
                 lab_http=addr,
                 lab_keys=str(keys),
                 lease=dict(
-                    url="http://" + addr,
-                    namespace="lab",
+                    target=str(ROOT / "target"),
                     node=name,
-                    ca="",
-                    token=str(ROOT / "token"),
+                    token=str(ROOT / (name + ".token")),
                 ),
             ),
         )
@@ -642,11 +649,14 @@ def exercise():
     assert int(Lab.leases[key]["metadata"]["resourceVersion"]) >= before + 2
     assert Lab.leases[key]["spec"]["holderIdentity"].startswith("mini-")
     assert wire(PORTS[0], app="mare")["role"] == "primary"
-    (ROOT / "next").write_text("rotated")
-    (ROOT / "next").chmod(0o600)
-    (ROOT / "next").replace(ROOT / "token")
+    for node, extra in (("air", b""), ("mini", b" ")):
+        bound_token(ROOT / "next", node, "rotated", extra)
+        (ROOT / "next").replace(ROOT / "mini.token")
+        assert wire(PORTS[0])["role"] == "standby" and not Lab.rotated.is_set()
+    bound_token(ROOT / "next", "mini", "rotated")
+    (ROOT / "next").replace(ROOT / "mini.token")
     assert Lab.rotated.wait(3)
-    print("PASS Lease renewed during slow health check, hot credential replacement")
+    print("PASS Lease renewal during slow health, wrong node/target rejected, hot credential replacement")
     broker("air")
     assert wire(PORTS[1])["role"] == "standby"
     assert wire(PORTS[0], mapping="bad")["error"]
