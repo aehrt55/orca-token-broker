@@ -40,6 +40,10 @@ jobs:
           ZIG_SHA256: ${{ matrix.zig_sha256 }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version=$(python3 -Ic 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+            test "$GITHUB_REF_NAME" = "linux-v$version"
+          fi
           test "$(uname -m)" = "$ARCH"
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --no-self-update --profile minimal --component rustfmt,clippy --target "$ARCH-unknown-linux-musl"
           cd "$RUNNER_TEMP"
@@ -88,7 +92,8 @@ jobs:
           [[ "$GITHUB_REF_NAME" =~ ^linux-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           repo="repos/$GITHUB_REPOSITORY"
           test "$(./gh api "$repo/compare/$GITHUB_SHA...main" --jq .merge_base_commit.sha)" = "$GITHUB_SHA"
-          test "$(./gh api "$repo/commits/tags/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          # Resolve both annotated and lightweight tags to the commit checked out above.
+          test "$(./gh api "$repo/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
           cd dist
           files=(gh-broker-linux-aarch64.tar.gz gh-broker-linux-x86_64.tar.gz)
           sha256sum "${files[@]}" > SHA256SUMS

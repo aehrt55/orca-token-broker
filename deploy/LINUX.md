@@ -22,7 +22,13 @@ awk -v file="$name.tar.gz" 'NF == 2 && $2 == file {print $1 "  " file}' SHA256SU
 tar -xzf "$name.tar.gz"
 ```
 
-套件內有 `gh-broker`、[worker](worker)、指向 `../gh-broker` 的 `bin/git` 和 `bin/gh`，另附第三方授權。目標 Linux 上可用 `"$name/gh-broker" --help` 確認能啟動。
+套件內有 `gh-broker`、[worker](worker)、指向 `../gh-broker` 的 `bin/git` 和 `bin/gh`，以及 `licenses/`，請保留整個目錄。目標 Linux 上可用 `"$name/gh-broker" --help` 確認能啟動。
+
+### 套件內的授權聲明
+
+[收集程式](../tests/linux-notices.py) 以 [cargo tree](https://doc.rust-lang.org/cargo/commands/cargo-tree.html) 和 Cargo.lock 取得對應 musl 目標的正常相依，排除建置、開發與程序巨集。一般相依以套件為單位列出，沒有逐函式判斷連結器移除了哪些程式碼。`licenses/crates.txt` 保留各版本原始授權、巢狀聲明和 ring 的 ISC 署名。`COPYRIGHT-library.html` 由 rustc 提供，涵蓋 Rust 標準庫。
+
+升級工具鏈時請一併核對 [Rust 的 musl 建置版本](https://github.com/rust-lang/rust/blob/1.100.1/src/ci/docker/scripts/musl.sh) 和 [LLVM 子模組](https://github.com/rust-lang/rust/tree/1.100.1/src)，更新 [Linux 執行期聲明](linux-licenses/)。目前收錄 [musl 1.2.5](https://musl.libc.org/releases/musl-1.2.5.tar.gz) 的 COPYRIGHT 與 [libunwind LICENSE.TXT](https://github.com/rust-lang/llvm-project/blob/0a5579eb649d3634a9c30ac873300cc2944fa070/libunwind/LICENSE.TXT)。這些聲明只適用於各自的第三方元件。
 
 ## 放進既有 EKS worker image
 
@@ -61,4 +67,4 @@ tests/package-linux "$arch"
 sha256sum "dist/gh-broker-linux-$arch.tar.gz"
 ```
 
-獨立複審與 CI 通過後，確認受審 commit 已在 main 歷史內，以有權限的維護者帳號對該完整 SHA 建立並推送全新 `linux-vX.Y.Z` tag。請保護這些 tag，限制建立者並禁止移動及刪除。不要預先建立 Release。僅新 tag 的兩個建置都成功後，發布工作才取得 `contents: write`，核對 main 歷史與遠端 tag，將同次執行的兩個 tar.gz 和 `SHA256SUMS` 一起交給 [gh release create](https://cli.github.com/manual/gh_release_create)。如中斷，先檢查 tag、草稿和資產，再決定如何恢復。發布後按上方步驟匿名驗收兩種架構。這些檢查不涵蓋實際 Tailnet 或 EKS 授權。
+開立以 main 為基底的 PR 即可跑兩個原生架構的 CI。獨立複審與 CI 通過後，請以保留受審 SHA 的方式合併，確認該 commit 已在 main 歷史內。由有權限的維護者對該完整 SHA 建立並推送全新 `linux-vX.Y.Z` tag（輕量或附註皆可）。版號必須與受審 `Cargo.toml` 的 `package.version` 一致。請保護這些 tag，限制建立者並禁止移動及刪除。不要預先建立 Release。僅新 tag 的兩個建置都成功後，發布工作才取得 `contents: write`，核對 main 歷史與遠端 tag，將同次執行的兩個 tar.gz 和 `SHA256SUMS` 一起交給 [gh release create](https://cli.github.com/manual/gh_release_create)。如中斷，先查回 tag、草稿和資產。已發布時勿重送。若有殘留草稿，先由維護者核對並處理。仍缺發布且 tag 未動時，7 天內可重跑失敗的工作，資產過期後改為[重跑整次 workflow](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)（首次執行起 30 天內）。發布後按上方步驟匿名驗收兩種架構。這些檢查不涵蓋實際 Tailnet 或 EKS 授權。
