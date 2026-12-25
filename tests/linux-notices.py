@@ -33,18 +33,21 @@ def crates(target):
             yield package
 
 
-def ring_credits(root):
-    # ring's LICENSE also refers to ISC notices in individual source headers.
-    lines = set()
+def source_notices(root):
+    # Keep complete license comments, including additional attributions and
+    # redistribution terms that are absent from the crate-level license.
+    headers = set()
     for folder in ("src", "crypto", "include"):
         for path in (root / folder).rglob("*"):
-            if path.suffix in {".rs", ".c", ".h"}:
-                text = path.read_text(encoding="utf-8")
-                if "Permission to use, copy" in text:
-                    lines.update(re.findall(r"^(?://|/\*) (Copyright .+)", text, re.M))
-    if not lines:
-        raise ValueError("check ring ISC source notices")
-    return "\n".join(sorted(lines))
+            if path.suffix not in {".rs", ".c", ".h", ".S", ".inl", ".asm"}:
+                continue
+            text = path.read_text(encoding="utf-8")
+            header = re.match(r"/\*.*?\*/|(?://[^\n]*(?:\n|$))+", text, re.S)
+            if header and any(term in header[0] for term in (
+                "Permission to use, copy", "Redistributions in binary form", "Permission is hereby granted"
+            )):
+                headers.add(header[0].rstrip("\n"))
+    return sorted(headers)
 
 
 def notices(target):
@@ -58,8 +61,10 @@ def notices(target):
         if not any(p.parent == root and p.stat().st_size for p in files):
             raise ValueError(f"check license files for {name}")
         yield f"=== {name} {package['version']} ({package['license'] or 'see license file'}) ==="
-        if name == "ring":
-            yield ring_credits(root)
+        headers = source_notices(root)
+        if name == "ring" and not any("Permission to use, copy" in h for h in headers):
+            raise ValueError("check ring ISC source notices")
+        yield from headers
         for path in files:
             yield f"--- {path.relative_to(root)} ---\n{path.read_text(encoding='utf-8')}"
 
