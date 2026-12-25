@@ -7,7 +7,7 @@
 - 一座已有的 AWS 商用分區 EKS、兩台能各自直達叢集 API 與 AWS Roles Anywhere 的 Mac。叢集須支援 [STANDARD Access Entry](https://docs.aws.amazon.com/eks/latest/userguide/creating-access-entries.html) 及 SelfSubjectReview／SelfSubjectAccessReview，認證模式為 API 或 API_AND_CONFIG_MAP。沒有合適路徑或授權時先停，不擴 API 公開網段。管理員需要 AWS CLI v2、jq、kubectl、Helm 4、Python 3.11+ 以及受控的 IAM、Roles Anywhere、EKS 和叢集管理授權。換發程序不持有這些授權。
 - 維運者為兩機各準備獨立人工 CA 和 [Roles Anywhere trust anchor](https://docs.aws.amazon.com/cli/latest/reference/rolesanywhere/create-trust-anchor.html)，同區同帳號。CA 私鑰離線保管。可由 AWS 控制台以外部憑證包匯入各自 CA 公開 PEM 並啟用。記下 ARN，核對指紋。每個簽發端只簽所屬機器那一個 CN。
 - 複製 `deploy/eks.example.json` 到自有受保護目錄作為 `input`，以自己的叢集名稱、區域、12 位帳號、未使用的專屬 namespace、App 別名陣列及兩個機名對應的信任錨 ARN 取代範例。機名用小寫英文字母開頭，可有數字與連字號。角色名 `gh-broker-<cluster>-<node>` 不能與任何既有角色或群組重名。機名最多 31 字元，需以字母或數字結尾。叢集名含大寫、底線或兩者合計超過 53 字元時，以叢集名 SHA-256 前 20 位十六進位取代名稱中的叢集段。以輸出的 subject 為準。`out` 指向不存在的絕對目錄。範例的 AWS 值均為虛構。
-- 另備自己的 GitHub Apps 和安裝、核准 repo、Apple 團隊簽章、兩機 TLS 身分、獨立的 Pod Tailscale tag。用自己的 Team、Bundle ID、服務前綴和 App 資料依[簽章設定與本人登錄](../CONFIGURATION.md#金鑰登錄)建立同步 v3 項目。Rust 只讀取核准項目。依[建置說明](../RUST.md)分別製作 Mac Broker 與 Linux client。不需要 Orca 派工狀態或特定目錄。
+- 另備自己的 GitHub Apps 和安裝、核准 repo、Apple 團隊簽章、兩機 TLS 身分、獨立的 Pod Tailscale tag。用自己的 Team、Bundle ID、服務前綴和 App 資料依[簽章設定與本人登錄](../CONFIGURATION.md#金鑰登錄)建立同步 v3 項目。Rust 只讀取核准項目。依[建置說明](../RUST.md)製作 Mac Broker，Linux client 可[下載並驗證套件](LINUX.md)或從原始碼建置。不需要 Orca 派工狀態或特定目錄。
 
 ## 產生部署資料
 
