@@ -72,3 +72,9 @@ Broker 依實際請求重新推導單庫權限，以 ring 產生短效 RS256 JWT
 - Broker 先核對命令、讀寫限制與 owner。每次簽發前，用所選 App 的 JWT [查詢該 repo 的安裝](https://docs.github.com/en/rest/apps/apps#get-a-repository-installation-for-the-authenticated-app)，核對安裝 ID、App、目標帳號、選擇模式及停用狀態。查不到、連線失敗或身分不符都拒絕。健康檢查仍依安裝 ID 執行，不能當作 repo 已獲授權的證據。
 - GitHub 安裝若選 All repositories，新增 repo 也會進入範圍。選 Selected repositories 則隨 GitHub 調整。每次都只請求當次 repo 和操作所需的權限，查回實際授權只有該 repo 才執行。簽發後即使範圍查核失敗仍會撤銷，查不到 401 就扣住結果。更改安裝範圍不會中斷已送出的操作。
 - 此政策不變更 `commands`、`local_commands`、`verify`、App 別名或 client 協議。兩機需獨立核對政策，apps.json 摘要不含 `repos`。回退前先讓進行中的撤銷完成，改回原清單再重啟測試版本。舊版不接受新字串。
+
+## 分離工作樹與網路容器
+
+部署控制端可以為每個任務固定 App、mapping 和命令，將工作樹內 client 的 Unix socket 請求逐筆送到網路容器。只在受信端設定 `GH_BROKER_CONFIG`、`GH_BROKER_APP` 和逗號分隔的 `GH_BROKER_COMMANDS`，啟動一次 `gh-broker forward`，送一筆 wire 請求並關閉 stdin。stdout 僅有一筆原協議回覆。缺欄、非 userspace、App 或 mapping 不合、命令未允許、額外資料或不明結果均停止。不要直接接收工作方的環境、檔名或可執行命令，不要記錄通道，也不要於失敗後改送另一台。Git 工作樹、檔案和原生 git 留在工作端，Broker 仍個別檢查每次操作。
+
+受信管理端可經原 TLS 連線傳送帶同一 App 及 mapping 的空資料請求，operation 例如 `{"tool":"profile-probe","verify":false,"commands":["git.read","gh.api"]}`。只有遠端、installation 模式、verify 相符、commands 完全相等且全部啟用、local_commands 相同且全關時才回傳群組角色。啟用前對兩端每個 App 核對，不能用一般角色探測取代。此探測不要求 GitHub 簽發，亦不證明某個 repo 的安裝授權。

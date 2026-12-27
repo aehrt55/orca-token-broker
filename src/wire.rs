@@ -16,6 +16,12 @@ pub enum Operation {
     // A legacy per-App primary must never satisfy a group election probe.
     #[serde(rename = "group-probe")]
     Probe,
+    // Deployment gate. Answer with the group role only on an exact policy match.
+    #[serde(rename = "profile-probe")]
+    Profile {
+        verify: bool,
+        commands: Vec<String>,
+    },
     Gh {
         args: Vec<String>,
         origin: String,

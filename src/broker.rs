@@ -96,6 +96,19 @@ pub struct Settings {
     #[cfg(feature = "lab")]
     pub lab_keys: PathBuf,
 }
+fn profile_matches(
+    enabled: &BTreeMap<String, bool>,
+    local: &BTreeMap<String, bool>,
+    names: &[String],
+) -> bool {
+    !names.is_empty()
+        && names.len() == enabled.len()
+        && names.len() == local.len()
+        && names.iter().collect::<HashSet<_>>().len() == names.len()
+        && names
+            .iter()
+            .all(|n| enabled.get(n) == Some(&true) && local.get(n) == Some(&false))
+}
 impl Settings {
     pub fn installation_scoped(&self) -> bool {
         matches!(self.repos, Repositories::Installation)
@@ -204,7 +217,16 @@ impl State {
         ensure!(req.mapping == s.mapping, "wrong mapping");
         let app = self.apps.get(&req.app).context("unsupported App")?;
         let lease = &self.lease;
-        if matches!(req.operation, Operation::Probe) {
+        if let Operation::Profile { verify, commands } = &req.operation {
+            ensure!(
+                remote.is_some()
+                    && *verify == s.verify
+                    && s.installation_scoped()
+                    && profile_matches(&s.commands, &s.local_commands, commands),
+                "unexpected profile"
+            );
+        }
+        if matches!(req.operation, Operation::Probe | Operation::Profile { .. }) {
             ensure!(body.is_empty(), "bad probe");
             let role = if remote.is_none() {
                 "local"
@@ -472,6 +494,20 @@ pub fn serve(settings: Settings) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_probe_requires_exact_remote_only_permissions() {
+        let names = vec!["git.read".to_string(), "gh.api".to_string()];
+        let yes = BTreeMap::from([(names[0].clone(), true), (names[1].clone(), true)]);
+        let no = BTreeMap::from([(names[0].clone(), false), (names[1].clone(), false)]);
+        assert!(profile_matches(&yes, &no, &names));
+        assert!(!profile_matches(&yes, &yes, &names));
+        assert!(!profile_matches(&yes, &no, &names[..1]));
+        assert!(!profile_matches(
+            &yes,
+            &no,
+            &[names[0].clone(), names[0].clone()]
+        ));
+    }
     #[test]
     fn repository_scope_is_explicit() {
         let parse = serde_json::from_str::<Repositories>;

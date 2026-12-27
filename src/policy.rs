@@ -76,7 +76,7 @@ pub fn plan(op: &Operation) -> Result<Plan> {
                 input: None,
             })
         }
-        Operation::Probe => bail!("probe has no scope"),
+        Operation::Probe | Operation::Profile { .. } => bail!("probe has no scope"),
     }
 }
 
