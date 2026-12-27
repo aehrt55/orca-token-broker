@@ -176,3 +176,81 @@ pub fn run(tool: String, mut args: Vec<String>) -> Result<i32> {
     io::stderr().write_all(&e)?;
     Ok(h.status)
 }
+
+// A trusted deployment controller has already bound this invocation to one task.
+// Read one typed request only. Never interpret a worker path or command as a local
+// executable here. The remote Broker still derives and enforces its own policy.
+fn validate_frame(c: &Client, req: &Request, app: &str, commands: &str, body: &[u8]) -> Result<()> {
+    ensure!(
+        c.socket.is_none() && c.userspace.is_some() && !c.brokers.is_empty(),
+        "forward requires a userspace deployment"
+    );
+    ensure!(
+        policy::atom(app) && req.app == app && req.mapping == c.mapping,
+        "task binding mismatch"
+    );
+    let plan = policy::plan(&req.operation)?;
+    ensure!(
+        commands.split(',').any(|name| name == plan.command),
+        "task command denied"
+    );
+    if matches!(req.operation, Operation::Gh { .. }) {
+        ensure!(
+            plan.input.map_or(body.is_empty(), |(_, path)| path == "-"),
+            "unexpected task input"
+        );
+    }
+    Ok(())
+}
+
+pub fn forward() -> Result<i32> {
+    let c: Client = config()?;
+    let app = env::var("GH_BROKER_APP")?;
+    let commands = env::var("GH_BROKER_COMMANDS")?;
+    let mut input = io::stdin().lock();
+    let (req, body, _) = wire::recv::<Request>(&mut input, INPUT)?;
+    ensure!(input.read(&mut [0u8])? == 0, "multiple task requests");
+    validate_frame(&c, &req, &app, &commands, &body)?;
+    let Output(reply, out, err) = c.exchange(req.operation, &body)?;
+    wire::send(io::stdout().lock(), &reply, &out, &err)?;
+    Ok(0)
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+    #[test]
+    fn one_task_multiple_repos_explicit_commands() {
+        let mut c: Client = serde_json::from_value(serde_json::json!({
+            "git":"/usr/bin/git","gh":"/usr/bin/gh","mapping":"pinned","scratch":"/work",
+            "userspace":{"cli":"/cli","socket":"/sock","tag":"tag:worker"},
+            "brokers":["100.64.1.10:8743"],"ca":"/ca"
+        }))
+        .unwrap();
+        let mut r = Request {
+            app: "alpha".into(),
+            mapping: "pinned".into(),
+            operation: Operation::Gh {
+                args: vec!["pr".into(), "list".into(), "-R".into(), "example/a".into()],
+                origin: String::new(),
+            },
+        };
+        let allowed = "gh.pr.list,git.read";
+        assert!(validate_frame(&c, &r, "alpha", allowed, b"").is_ok());
+        assert!(validate_frame(&c, &r, "beta", allowed, b"").is_err());
+        assert!(validate_frame(&c, &r, "alpha", allowed, b"unexpected").is_err());
+        assert!(validate_frame(&c, &r, "alpha", "gh.pr.list.extra", b"").is_err());
+        r.operation = Operation::Git {
+            repo: "example/b".into(),
+            route: "git-upload-pack".into(),
+            version: "version=2".into(),
+            workflows: false,
+        };
+        assert!(validate_frame(&c, &r, "alpha", allowed, b"pack").is_ok());
+        r.mapping = "changed".into();
+        assert!(validate_frame(&c, &r, "alpha", allowed, b"pack").is_err());
+        r.mapping = "pinned".into();
+        c.socket = Some("/other".into());
+        assert!(validate_frame(&c, &r, "alpha", allowed, b"pack").is_err());
+    }
+}

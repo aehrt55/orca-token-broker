@@ -22,3 +22,25 @@ python3 -IBS tests/rust_lab.py target/lab/debug/gh-broker "$scratch" --group-onl
 ```
 
 Use a private short scratch path for Unix sockets. This runs the stdin launcher and worker wrapper with mock SDK, GitHub and Lease endpoints and a loopback-only CLI double. It tests both aliases on one group before and after failover, fencing on Lease errors, and refusing to return output without proof of revocation. Only cleanup may retry. It does not exercise a live identity, route or relay. The Broker checks membership of the configured tag. Enforce exclusivity at node enrollment, account review and the client, and verify the sole node on both peers before any operation.
+
+## Per-task split-container transport
+
+The deployment may run the regular client next to the Git checkout with a private
+Unix socket, and the userspace client in a separate trusted network container.
+The controller must own both exec streams, pin both binaries, verify the job
+identity and lifetime, and relay only a single bounded Broker frame per invocation.
+Never expose the Tailscale control socket to the checkout or start a shared TCP
+listener. The controller can see repository data and must not persist frames.
+
+Run `gh-broker forward` in the network container with its own trusted
+`GH_BROKER_CONFIG` (userspace + TLS), `GH_BROKER_APP` and comma-separated
+`GH_BROKER_COMMANDS` set by the controller. Supply one request on stdin and
+close the writer. The forwarder checks the exact alias, mapping, operation
+and input shape. It uses the regular group probes and sends one operation,
+returning one framed reply. No checkout command runs in the network container.
+Never retry an unknown result. The Broker independently enforces the installation,
+command policy and verification mode, including any write restrictions.
+
+Ensure each task uses its own protected directory and socket. Same-UID workers
+must be mutually trusted. An assigned alias does not make a same-UID process a
+separate security principal. Use separate identities for different trust domains.

@@ -92,6 +92,7 @@ fn run() -> Result<i32> {
         args.insert(0, name.into());
     }
     let mode = match args.first().map(String::as_str) {
+        Some("forward") if args.len() == 1 => return client::forward(),
         Some("broker" | "client") => args.remove(0),
         Some("--help" | "-h") => {
             println!(
