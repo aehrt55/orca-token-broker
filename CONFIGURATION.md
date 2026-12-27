@@ -39,3 +39,5 @@
 - grantDirectory 是相對於 OrcaTokenBroker 的許可目錄。轉送端限制命令格式，並要求寫入具備有效的派工與分支許可。
 
 本機一般推送預設只要求內容寫入。若有意修改工作流程，可針對該次操作設定 `ORCA_GH_WORKFLOWS=1`。使用 `ORCA_GH_AUDIT=1` 可在撤銷後驗證拒絕結果。稽核輸出含 App、派工與儲存庫識別資料，請勿公開。
+
+For an opt-in Tailscale userspace connection from a trusted client, see [userspace transport](deploy/USERSPACE.md).

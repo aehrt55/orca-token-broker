@@ -72,16 +72,13 @@ def target_config(lease):
 
 def validate_target(t, node):
     require(re.fullmatch(r"[a-z](?:[a-z0-9-]{0,29}[a-z0-9])?", node))
-    require(set(t) == {"cluster", "region", "account", "namespace", "aliases", "url", "ca"}
+    require(set(t) == {"cluster", "region", "account", "namespace", "lease_name", "url", "ca"}
             and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", t["cluster"])
             and re.fullmatch(r"[a-z0-9-]+", t["region"])
             and re.fullmatch(r"[0-9]{12}", t["account"])
             and re.fullmatch(r"https://[A-Za-z0-9.-]+", t["url"])
             and re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", t["namespace"])
-            and isinstance(t["aliases"], list) and t["aliases"]
-            and len(t["aliases"]) == len(set(t["aliases"]))
-            and all(re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,50}[a-z0-9])?", a)
-                    for a in t["aliases"]))
+            and t["lease_name"] == "broker-leader")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(cadata=base64.b64decode(t["ca"], validate=True).decode("ascii"))
     return context
@@ -184,7 +181,7 @@ def credential(t, i, cert, env):
     return token
 
 
-def verify_access(t, i, token, context, audit):
+def verify_access(t, i, token, context, audit, legacy_names):
     def request(path, body=None):
         conn = http.client.HTTPSConnection(t["url"][8:], context=context, timeout=8)
         try:
@@ -218,18 +215,29 @@ def verify_access(t, i, token, context, audit):
         authorize("update", "leases", "outside-broker")
         authorize("create", "leases")
         authorize("watch", "leases")
-    for alias in t["aliases"]:
-        name = "gh-broker-" + alias
-        if audit:
-            authorize("update", "leases", name, True)
-            for verb in ("patch", "delete"):
-                authorize(verb, "leases", name)
-        obj = request("/apis/coordination.k8s.io/v1/namespaces/" + t["namespace"] + "/leases/" + name)
-        require(obj["metadata"]["name"] == name and obj["metadata"]["namespace"] == t["namespace"])
+        # A name-scoped grant from 0.1.0 is invisible to the generic negative check.
+        for legacy in legacy_names:
+            for verb in ("get", "update"):
+                authorize(verb, "leases", legacy)
+    name = t["lease_name"]
+    if audit:
+        for verb in ("get", "update"):
+            authorize(verb, "leases", name, True)
+        for verb in ("patch", "delete"):
+            authorize(verb, "leases", name)
+    obj = request("/apis/coordination.k8s.io/v1/namespaces/" + t["namespace"] + "/leases/" + name)
+    require(obj["metadata"]["name"] == name and obj["metadata"]["namespace"] == t["namespace"])
 
 
 def execute(action, broker, candidate=None):
-    lease = json.loads(private(broker))["lease"]
+    settings = json.loads(private(broker))
+    lease = settings["lease"]
+    legacy_names = []
+    if action == "activate":
+        aliases = [s["alias"] for s in settings["signers"]]
+        require(aliases and len(set(aliases)) == len(aliases)
+                and all(re.fullmatch(r"[a-z0-9-]{1,100}", a) for a in aliases))
+        legacy_names = ["gh-broker-" + alias for alias in aliases]
     token = Path(lease["token"])
     home = token.parent
     directory(home)
@@ -260,7 +268,7 @@ def execute(action, broker, candidate=None):
             if not validate_leaf(cert, home, i["subject"], env) and action == "refresh":
                 remind(home, env)
             value = credential(t, i, cert, env)
-            verify_access(t, i, value, context, action == "activate")
+            verify_access(t, i, value, context, action == "activate", legacy_names)
             if action == "activate":
                 os.replace(cert, current)
             atomic(token, binding + b"\n" + value.encode("ascii"))

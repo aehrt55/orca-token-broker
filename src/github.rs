@@ -6,96 +6,13 @@ use base64::{
 use broker::{App, Settings};
 use policy::Plan;
 use reqwest::blocking::{Client, Response};
-use ring::{rand::SystemRandom, signature};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::{io::Write, process::Stdio, thread, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use wait_timeout::ChildExt;
 use wire::{Operation, Output, Reply};
 use zeroize::Zeroizing;
-#[cfg(all(target_os = "macos", not(feature = "lab")))]
-mod mac {
-    use super::*;
-    use std::ffi::{CString, c_char};
-    unsafe extern "C" {
-        fn broker_signature(group: *const c_char) -> i32;
-        fn broker_read_key(
-            group: *const c_char,
-            service: *const c_char,
-            account: *const c_char,
-            out: *mut u8,
-            capacity: usize,
-        ) -> usize;
-    }
-    pub fn check(group: &str) -> Result<()> {
-        let group = CString::new(group)?;
-        // SAFETY: the bridge borrows the NUL-terminated string only for this call.
-        ensure!(
-            unsafe { broker_signature(group.as_ptr()) } == 1,
-            "missing or unsafe Broker signature or entitlements"
-        );
-        Ok(())
-    }
-    pub(super) fn key(s: &Settings, a: &App) -> Result<Zeroizing<Vec<u8>>> {
-        let group = CString::new(s.access_group.as_str())?;
-        let service = CString::new(format!("{}.signing.v3", s.service_prefix))?;
-        let account = CString::new(format!("{}.{}", a.slug, a.id))?;
-        let mut der = Zeroizing::new(vec![0; 16384]);
-        // SAFETY: input strings and the exclusively borrowed output buffer stay
-        // alive across the synchronous call. The bridge checks the capacity.
-        let size = unsafe {
-            broker_read_key(
-                group.as_ptr(),
-                service.as_ptr(),
-                account.as_ptr(),
-                der.as_mut_ptr(),
-                der.len(),
-            )
-        };
-        ensure!(
-            (1..=der.len()).contains(&size),
-            "Keychain unavailable or unexpected attributes"
-        );
-        der.truncate(size);
-        Ok(der)
-    }
-}
-#[cfg(all(target_os = "macos", not(feature = "lab")))]
-pub use mac::check as check_signature;
-#[cfg(all(target_os = "macos", not(feature = "lab")))]
-use mac::key;
-#[cfg(feature = "lab")]
-fn key(s: &Settings, a: &App) -> Result<Zeroizing<Vec<u8>>> {
-    Ok(Zeroizing::new(fs::read(
-        s.lab_keys.join(format!("{}.der", a.id)),
-    )?))
-}
-#[cfg(all(not(target_os = "macos"), not(feature = "lab")))]
-fn key(_: &Settings, _: &App) -> Result<Zeroizing<Vec<u8>>> {
-    bail!("requires macOS Keychain")
-}
-
-pub fn sign(s: &Settings, a: &App) -> Result<Zeroizing<String>> {
-    let der = key(s, a)?;
-    let pair = signature::RsaKeyPair::from_der(&der)
-        .map_err(|_| anyhow::anyhow!("RSA key unavailable"))?;
-    let now = OffsetDateTime::now_utc().unix_timestamp();
-    let claims = json!({"iss":a.client,"iat":now-60,"exp":now+240});
-    let msg = format!(
-        "{}.{}",
-        B64.encode(br#"{"alg":"RS256","typ":"JWT"}"#),
-        B64.encode(claims.to_string())
-    );
-    let mut sig = vec![0; pair.public().modulus_len()];
-    pair.sign(
-        &signature::RSA_PKCS1_SHA256,
-        &SystemRandom::new(),
-        msg.as_bytes(),
-        &mut sig,
-    )
-    .map_err(|_| anyhow::anyhow!("signing failed"))?;
-    Ok(Zeroizing::new(format!("{msg}.{}", B64.encode(sig))))
-}
 pub fn http() -> reqwest::blocking::ClientBuilder {
     Client::builder()
         .no_proxy()
@@ -122,15 +39,35 @@ impl std::fmt::Display for RevocationFailure {
 }
 impl std::error::Error for RevocationFailure {}
 pub struct Github {
+    signers: signer::Registry,
     client: Client,
     api: String,
     git: String,
 }
 impl Github {
-    pub fn new(_s: &Settings) -> Result<Self> {
+    pub fn sign(&self, a: &App) -> Result<Zeroizing<String>> {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let claims = json!({"iss":a.client,"iat":now-60,"exp":now+240});
+        let msg = format!(
+            "{}.{}",
+            B64.encode(br#"{"alg":"RS256","typ":"JWT"}"#),
+            B64.encode(claims.to_string())
+        );
+        let sig = self
+            .signers
+            .get(&a.alias)
+            .context("no signer")?
+            .sign(msg.as_bytes())?;
+        Ok(Zeroizing::new(format!("{msg}.{}", B64.encode(sig))))
+    }
+    pub fn new(
+        s: &Settings,
+        apps: &BTreeMap<String, App>,
+        credential: signer::Credential,
+    ) -> Result<Self> {
         #[cfg(feature = "lab")]
         let (api, git) = {
-            let addr = _s.lab_http;
+            let addr = s.lab_http;
             ensure!(addr.ip().is_loopback(), "lab requires loopback");
             (format!("http://{addr}"), format!("http://{addr}"))
         };
@@ -138,6 +75,7 @@ impl Github {
         let (api, git) = ("https://api.github.com".into(), "https://github.com".into());
         Ok(Self {
             client: http().build()?,
+            signers: signer::registry(s, apps, credential)?,
             api,
             git,
         })
@@ -162,8 +100,9 @@ impl Github {
         s: &Settings,
         a: &App,
         timeout: Duration,
+        request_repo: Option<&str>,
     ) -> Result<Zeroizing<String>> {
-        let jwt = sign(s, a)?;
+        let jwt = self.sign(a)?;
         let read = |path: &str| {
             json_response(
                 self.api(reqwest::Method::GET, path, &jwt)
@@ -177,7 +116,24 @@ impl Github {
             who["id"] == a.id && who["slug"] == a.slug && who["owner"]["id"] == s.owner_id,
             "app mismatch"
         );
-        let i = read(&format!("/app/installations/{}", a.install))?;
+        // Health probes and explicit lists retain the previous ID check.
+        // For installation scope ask GitHub about this exact repo instead,
+        // using this App's JWT. Never mint a broad token to enumerate repos.
+        let i = match request_repo {
+            Some(repo) if s.installation_scoped() => {
+                let installation = read(&format!("/repos/{repo}/installation"))?;
+                ensure!(
+                    installation["target_id"] == s.owner_id
+                        && matches!(
+                            installation["repository_selection"].as_str(),
+                            Some("all" | "selected")
+                        ),
+                    "invalid repository installation"
+                );
+                installation
+            }
+            _ => read(&format!("/app/installations/{}", a.install))?,
+        };
         ensure!(
             i["id"] == a.install
                 && i["app_id"] == a.id
@@ -255,7 +211,7 @@ impl Github {
         data: Vec<u8>,
         fence: impl Fn() -> Result<()>,
     ) -> Result<Output> {
-        let jwt = self.authenticate(s, a, Duration::from_secs(30))?;
+        let jwt = self.authenticate(s, a, Duration::from_secs(30), Some(&p.repo))?;
         let name = p.repo.split_once('/').context("repo")?.1;
         let mut grant = json_response(
             self.api(

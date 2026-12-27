@@ -22,6 +22,3 @@ zeroize = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 time = { version = "0.3", features = ["parsing", "formatting"] }
 wait-timeout = "0.2"
-
-[build-dependencies]
-cc = "1"

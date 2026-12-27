@@ -13,6 +13,8 @@ pub struct Request {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "tool", rename_all = "lowercase")]
 pub enum Operation {
+    // A legacy per-App primary must never satisfy a group election probe.
+    #[serde(rename = "group-probe")]
     Probe,
     Gh {
         args: Vec<String>,

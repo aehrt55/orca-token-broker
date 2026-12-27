@@ -15,11 +15,11 @@ CHART = ROOT / "charts" / NAME
 OCI = "oci://ghcr.io/aehrt55/orca-token-broker/" + NAME
 VERSION = re.search(r"^version: ([0-9.]+)$", (CHART / "Chart.yaml").read_text(), re.M)[1]
 RBAC = "rbac.authorization.k8s.io"
-SAMPLE = dict(aliases=["michiru", "mare"], groups=["gh-broker-orchard-dev-north", "gh-broker-orchard-dev-south"])
+SAMPLE = dict(groups=["gh-broker-orchard-dev-north", "gh-broker-orchard-dev-south"])
 
 
 def check(objects, ns, values, live=False):
-    leases = sorted("gh-broker-" + a for a in values["aliases"])
+    leases = ["broker-leader"]
     groups = sorted(values["groups"])
     assert len(objects) == len(leases) + 1 + len(groups)
     indexed = {(obj["kind"], obj["metadata"]["name"]): obj for obj in objects}
@@ -55,10 +55,9 @@ def offline(run, chart):
     run("helm", "lint", "--strict", chart)
     raw = run("helm", "template", NAME, chart, "--namespace", "no-grants")
     defaults = json.loads(run("yq", "eval-all", "-o=json", "-I=0", "[.]", "-", data=raw))
-    check(defaults, "no-grants", dict(aliases=["example"], groups=[]))
+    check(defaults, "no-grants", dict(groups=[]))
     for ns, values in [("orchard-election", SAMPLE),
-                       ("delta-lease", dict(aliases=["build", "docs", "review"],
-                                            groups=["gh-broker-delta-a", "gh-broker-delta-b"]))]:
+                       ("delta-lease", dict(groups=["gh-broker-delta-a", "gh-broker-delta-b"]))]:
         install = template(ns, values)
         upgrade = template(ns, dict(values, groups=values["groups"][1:]), "--is-upgrade")
         for key, obj in install.items():
@@ -66,14 +65,14 @@ def offline(run, chart):
                 assert obj == upgrade[key]
         print("PASS lint and template", ns, "exact RBAC, suspension, unchanged Lease metadata without spec")
     for bad in (dict(groups=["system:authenticated"]), dict(groups=SAMPLE["groups"] * 2),
-                dict(groups=[SAMPLE["groups"][0]] * 2), dict(aliases=["a", "a"]),
+                dict(groups=[SAMPLE["groups"][0]] * 2), dict(aliases=["old-a", "old-b"]),
                 dict(aliases=[]), dict(aliases=["*"]), dict(namespace="other"), dict(extra=True)):
         try:
             run("helm", "template", NAME, chart, "-f", "-", data=json.dumps(bad).encode())
         except subprocess.CalledProcessError:
             continue
         raise AssertionError("Invalid values accepted")
-    print("PASS broad grants, duplicates, empty or wildcard aliases and unknown fields rejected")
+    print("PASS broad grants, duplicates, legacy alias settings and unknown fields rejected")
 
 
 def published(run, home, digest):
@@ -103,7 +102,7 @@ def published(run, home, digest):
         resources(SAMPLE)
         spec = dict(holderIdentity="synthetic", leaseDurationSeconds=20,
                     renewTime="2026-01-01T00:00:00.000000Z", leaseTransitions=3)
-        lease = "gh-broker-" + SAMPLE["aliases"][0]
+        lease = "broker-leader"
         kube("patch", "lease", lease, "--type=merge", "-p", json.dumps(dict(spec=spec)))
         before = json.loads(kube("get", "lease", lease, "-o", "json"))
         reduced = dict(SAMPLE, groups=SAMPLE["groups"][1:])
@@ -114,8 +113,7 @@ def published(run, home, digest):
         assert before["spec"] == after["spec"] and after["spec"]["holderIdentity"] == "synthetic"
         run("helm", "uninstall", NAME, "--kube-context", context, "--namespace", ns)
         left = json.loads(kube("get", "roles,rolebindings,leases", "-o", "json"))["items"]
-        assert sorted((obj["kind"], obj["metadata"]["name"]) for obj in left) == sorted(
-            ("Lease", "gh-broker-" + a) for a in SAMPLE["aliases"])
+        assert sorted((obj["kind"], obj["metadata"]["name"]) for obj in left) == [("Lease", "broker-leader")]
         print("PASS anonymous GHCR install, RBAC, live Lease upgrade and removal of grants", VERSION, digest)
     finally:
         run("kind", "delete", "cluster", "--name", cluster)

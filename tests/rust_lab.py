@@ -31,7 +31,7 @@ APPS = [
 ]
 REPO = "demo/project"
 ACCOUNT = {"login": "Demo", "id": 99}
-ROWS = [{"owner": ACCOUNT, "full_name": REPO}]
+SECOND = "demo/second"
 
 
 def call(*args, data=b"", **kw):
@@ -62,6 +62,10 @@ class Lab(http.server.BaseHTTPRequestHandler):
     revoked = set()
     proofs = set()
     grants = []
+    lookups = []
+    mints = []
+    lookup_fault = None
+    excess_scope = False
     lease_down = False
     bad_scope = False
     lose_delete = False
@@ -116,7 +120,7 @@ class Lab(http.server.BaseHTTPRequestHandler):
         if path.startswith("/apis/coordination.k8s.io/"):
             return self.lease(raw)
         auth = self.headers["Authorization"]
-        if path.startswith("/app"):
+        if path.startswith(("/app", "/repos/")):
             assert auth.startswith("Bearer ")
             h, c, sig = auth[7:].split(".")
             claims = json.loads(unpad(c))
@@ -143,21 +147,29 @@ class Lab(http.server.BaseHTTPRequestHandler):
             if path == "/app":
                 return self.reply(200, dict(app, owner=ACCOUNT))
             install = f"/app/installations/{app['install']}"
+            row = dict(id=app["install"], account=ACCOUNT, app_id=app["id"], suspended_at=None)
             if path == install:
-                return self.reply(
-                    200,
-                    dict(
-                        id=app["install"],
-                        account=ACCOUNT,
-                        app_id=app["id"],
-                        suspended_at=None,
-                    ),
-                )
+                return self.reply(200, row)
+            if path.startswith("/repos/"):
+                assert self.command == "GET" and path.endswith("/installation")
+                repo = path.removeprefix("/repos/").removesuffix("/installation")
+                self.lookups.append((app["alias"], repo))
+                selection = "all" if app["alias"] == "michiru" else "selected"
+                if repo != REPO and not (selection == "all" and repo == SECOND):
+                    return self.reply(404)
+                row.update(repository_selection=selection, target_id=ACCOUNT["id"])
+                if isinstance(self.lookup_fault, int):
+                    return self.reply(self.lookup_fault)
+                if self.lookup_fault:
+                    row.update(self.lookup_fault)
+                return self.reply(200, row)
+            self.mints.append((app["alias"], path, json.loads(raw)))
             assert path == install + "/access_tokens" and self.command == "POST"
             grant = json.loads(raw)
-            assert grant["repositories"] == ["project"]
+            assert grant["repositories"] in (["project"], ["second"])
+            repo = "demo/" + grant["repositories"][0]
             token = "ghs_" + app["alias"] + "_" + secrets.token_hex(20)
-            self.tokens[token] = app["alias"]
+            self.tokens[token] = repo
             self.grants.append((app["alias"], grant["permissions"]))
             if self.bad_scope:
                 grant["permissions"] = {"administration": "write"}
@@ -169,7 +181,7 @@ class Lab(http.server.BaseHTTPRequestHandler):
                 dict(
                     token=token,
                     permissions=grant["permissions"],
-                    repositories=ROWS,
+                    repositories=[dict(owner=ACCOUNT, full_name=repo)],
                     expires_at=exp.isoformat(),
                 ),
             )
@@ -192,7 +204,10 @@ class Lab(http.server.BaseHTTPRequestHandler):
                     return self.reply(503)
                 self.proofs.add(t)
                 return self.reply(401)
-            return self.reply(200, dict(total_count=1, repositories=ROWS))
+            rows = [dict(owner=ACCOUNT, full_name=self.tokens[t])]
+            if self.excess_scope:
+                rows.append(dict(owner=ACCOUNT, full_name="demo/unrequested"))
+            return self.reply(200, dict(total_count=len(rows), repositories=rows))
         assert path.startswith("/demo/project.git/")
         t = (
             base64.b64decode(auth.removeprefix("Basic "))
@@ -363,8 +378,21 @@ def configure(server):
         (ROOT / tool).symlink_to(BIN)
     who = script(
         ROOT / "tailscale",
-        """import sys, json, pathlib
+        """import sys, json, pathlib, os
+assert os.environ.get("TAILSCALE_BE_CLI") == "1"
 assert sys.argv[1:3] == ["whois", "--json"] and sys.argv[3].startswith("127.0.0.1:")
+fault = pathlib.Path(__file__).with_name("whois-fault")
+if fault.exists():
+    mode = fault.read_text()
+    if mode == "gui":
+        print("GUI mode")
+        sys.exit(0)
+    if mode == "error":
+        print(json.dumps({"Node":{"Tags":["tag:eks"]}}))
+        sys.exit(1)
+    if mode == "wrong-tag":
+        print(json.dumps({"Node":{"Tags":["tag:other"]}}))
+        sys.exit(0)
 print(json.dumps({"Node":{"Tags":[] if pathlib.Path(__file__).with_name("revoked").exists() else ["tag:eks"]}}))
 """,
     )
@@ -379,7 +407,7 @@ print(json.dumps({"Node":{"Tags":[] if pathlib.Path(__file__).with_name("revoked
     )
     write(ROOT / "target", dict(url="http://" + addr, namespace="lab", ca="",
                                 cluster="isolated", region="local", account="123456789012",
-                                aliases=[a["alias"] for a in APPS]))
+                                lease_name="broker-leader"))
     (ROOT / "target").chmod(0o600)
     for name, p in zip(("mini", "air"), PORTS):
         bound_token(ROOT / (name + ".token"), name, "lab-only")
@@ -387,8 +415,10 @@ print(json.dumps({"Node":{"Tags":[] if pathlib.Path(__file__).with_name("revoked
             ROOT / f"gh-{name}",
             r"""import json,os,pathlib,sys
 assert os.getcwd()=="/" and "GH_BROKER_APP" not in os.environ and "GITHUB_TOKEN" not in os.environ
+assert not any("synthetic-" in a for a in [*sys.argv,*os.environ.values()])
+assert "TAILSCALE_BE_CLI" not in os.environ
 t=os.environ["GH_TOKEN"]
-assert os.environ["GH_REPO"]=="demo/project"
+assert os.environ["GH_REPO"]==("demo/second" if "repos/demo/second" in sys.argv else "demo/project")
 if "leak" in sys.argv: print(t)
 if "one" in sys.argv:
     with pathlib.Path(__file__).with_name("once").open("a") as f: f.write("write\n")
@@ -411,8 +441,7 @@ sys.exit(42 if "exit42" in sys.argv else 0)
             dict(
                 owner="demo",
                 owner_id=99,
-                access_group="test",
-                service_prefix="lab",
+                signers=[dict(alias=a["alias"], provider="fixture") for a in APPS],
                 mapping=MAPPING,
                 apps=apps,
                 repos=[REPO],
@@ -445,7 +474,12 @@ sys.exit(42 if "exit42" in sys.argv else 0)
         )
 
 
-def broker(name):
+def frame(name):
+    data = ("synthetic-" + name).encode("ascii")
+    return struct.pack(">H",len(data)) + data
+
+
+def broker(name, *, source=None):
     env = dict(
         ENV,
         GH_BROKER_CONFIG=str(ROOT / (name + ".json")),
@@ -455,9 +489,11 @@ def broker(name):
     old_stamp = old.stat().st_ctime_ns if old.exists() else None
     with (ROOT / "log").open("ab") as f:
         p = sp.Popen(
-            [BIN] if name == "air" else [BIN, "broker"], env=env, stdout=f, stderr=f
+            [BIN] if name == "air" else [BIN, "broker"], env=env, stdin=sp.PIPE, stdout=f, stderr=f
         )
         PROCS.append(p)
+        p.stdin.write(frame(source or name))
+        p.stdin.close()
     wait(
         lambda: (
             (old.is_socket() and old.stat().st_ctime_ns != old_stamp)
@@ -471,7 +507,7 @@ def broker(name):
 
 def wire(port, op=None, app="michiru", mapping=None, drop=False):
     h = json.dumps(
-        dict(app=app, mapping=mapping or MAPPING, operation=op or {"tool": "probe"})
+        dict(app=app, mapping=mapping or MAPPING, operation=op or {"tool": "group-probe"})
     ).encode()
     with socket.create_connection(("127.0.0.1", port), timeout=5) as tcp:
         with CTX.wrap_socket(tcp, server_hostname="127.0.0.1") as s:
@@ -596,7 +632,7 @@ def lost_receipt():
         write(ROOT / "drop", conf)
 
         def accept():
-            for tool in ("probe", "gh"):
+            for tool in ("group-probe", "gh"):
                 with (
                     server.wrap_socket(listener.accept()[0], server_side=True) as s,
                     s.makefile("rb") as r,
@@ -604,7 +640,7 @@ def lost_receipt():
                     n, o, e = struct.unpack(">III", r.read(12))
                     assert json.loads(r.read(n))["operation"]["tool"] == tool
                     r.read(o + e)
-                    if tool == "probe":
+                    if tool == "group-probe":
                         time.sleep(6.25)  # whois, Lease and TLS can exceed the old 6s budget
                         reply = json.dumps(
                             dict(status=0, role="primary", mime="", error="")
@@ -642,7 +678,8 @@ def exercise():
     # Hold the next periodic GitHub call past the lab freshness window.
     Lab.slow_health = True
     assert Lab.started.wait(8)
-    key = "/apis/coordination.k8s.io/v1/namespaces/lab/leases/gh-broker-mare"
+    key = "/apis/coordination.k8s.io/v1/namespaces/lab/leases/broker-leader"
+    assert set(Lab.leases) == {key}
     before = int(Lab.leases[key]["metadata"]["resourceVersion"])
     assert Lab.done.wait(4)
     Lab.slow_health = False
@@ -657,7 +694,7 @@ def exercise():
     (ROOT / "next").replace(ROOT / "mini.token")
     assert Lab.rotated.wait(3)
     print("PASS Lease renewal during slow health, wrong node/target rejected, hot credential replacement")
-    broker("air")
+    air = broker("air")
     assert wire(PORTS[1])["role"] == "standby"
     assert wire(PORTS[0], mapping="bad")["error"]
     deploy = Path(__file__).resolve().parents[1] / "deploy"
@@ -774,7 +811,11 @@ def exercise():
     pod("denied")
     (ROOT / "revoked").unlink()
     Lab.lease_down = True
-    client(*view, code=77)
+    before_mints = len(Lab.mints)
+    for a in APPS:
+        assert wire(PORTS[0], app=a["alias"])["role"] == "standby"
+        client(*view, app=a["alias"], code=77)
+    assert len(Lab.mints) == before_mints
     client(*view, conf="air")
     Lab.lease_down = False
     wait(lambda: wire(PORTS[0])["role"] == "primary")
@@ -783,11 +824,18 @@ def exercise():
     )
     (ROOT / "mini-keys/2.der").unlink()
     wait(lambda: wire(PORTS[1], app="mare")["role"] == "primary")
-    assert wire(PORTS[0], app="michiru")["role"] == "primary"
+    assert wire(PORTS[0], app="michiru")["role"] == "standby"
+    assert wire(PORTS[1], app="michiru")["role"] == "primary"
+    assert json.loads(client(*view, app="michiru").stdout)[:2] == ["gh-air", "michiru"]
     assert json.loads(client(*view, app="mare").stdout)[:2] == ["gh-air", "mare"]
     client(*view, app="mare", conf="mini", code=77)
     shutil.copy(ROOT / "2.der", ROOT / "mini-keys")
-    print("PASS signing loss transfers only the selected App, no alias substitution")
+    print("PASS one signing loss transfers the whole group without alias substitution")
+    # Return both aliases to Mini before the independent dropped-write test.
+    air.terminate()
+    air.wait()
+    wait(lambda: all(wire(PORTS[0], app=a["alias"])["role"] == "primary" for a in APPS))
+    broker("air")
     n = len(Lab.tokens)
     wire(
         PORTS[0],
@@ -845,6 +893,319 @@ def exercise():
     print("PASS failed DELETE or successful DELETE without 401 withholds output")
 
 
+def exercise_installation():
+    for p in PROCS:
+        if p.poll() is None:
+            p.terminate()
+            p.wait()
+    Lab.lose_proof = False
+    assert not Lab.lookups  # Legacy clients used the installation ID endpoint.
+    cfg = ROOT / "mini.json"
+    settings = json.loads(cfg.read_text())
+
+    def request(repo, alias="michiru", code=0):
+        args = ["api", "--method", "GET", "repos/" + repo, "--jq", ".full_name"]
+        r = client("gh", *args, app=alias, conf="mini", code=code)
+        if not code:
+            assert json.loads(r.stdout) == ["gh-mini", alias, args]
+        else:
+            assert not r.stdout
+
+    def stop(p):
+        p.terminate()
+        p.wait()
+
+    before = len(Lab.mints)
+    for allowed, denied in (([], REPO), ([REPO], SECOND)):
+        write(cfg, dict(settings, repos=allowed))
+        mini = broker("mini")
+        request(denied, code=77)
+        stop(mini)
+    assert len(Lab.mints) == before and not Lab.lookups
+    write(cfg, dict(settings, repos="installation", verify=True,
+                    commands={"gh.api": True, "gh.pr.create": True}))
+    mini = broker("mini")
+    request("other/project", code=77)
+    request("demo-other/project", code=77)
+    client("gh", "pr", "list", "-R", REPO, conf="mini", code=77)
+    client("gh", "pr", "create", "--head", "topic", "-R", REPO, conf="mini", code=77)
+    assert not Lab.lookups and len(Lab.mints) == before
+    prior = set(Lab.tokens)
+    for app, repo in [(APPS[0], SECOND), (APPS[1], REPO)]:
+        request(repo, app["alias"])
+        assert Lab.lookups[-1] == (app["alias"], repo)
+        assert Lab.mints[-1] == (app["alias"], f"/app/installations/{app['install']}/access_tokens",
+                                dict(repositories=[repo.split("/")[1]], permissions={"metadata": "read"}))
+    assert len(Lab.lookups) == 2 and len(Lab.mints) == before + 2
+    request(SECOND, "mare", 77)  # Same repo, different App with selected access.
+    assert Lab.lookups[-1] == ("mare", SECOND)
+    request("demo/missing", code=77)
+    for fault in (403, 404, 503, dict(id=12), dict(app_id=2), dict(account=dict(id=98, login="Demo")),
+                  dict(account=dict(id=99, login="other")), dict(suspended_at="now"),
+                  dict(target_id=98), dict(repository_selection="unknown")):
+        Lab.lookup_fault = fault
+        n = len(Lab.lookups)
+        request(SECOND, code=77)
+        assert len(Lab.lookups) == n + 1
+    Lab.lookup_fault = None
+    assert len(Lab.mints) == before + 2
+    Lab.excess_scope = True
+    request(SECOND, code=77)
+    Lab.excess_scope = False
+    issued = set(Lab.tokens) - prior
+    assert len(issued) == 3 and issued <= Lab.revoked and issued <= Lab.proofs
+    stop(mini)
+    write(cfg, settings)
+    print("PASS explicit installation scope, per-App repo checks, owner and commands, exact grants and 3 verified 401s")
+
+
+def sdk_settings():
+    for node in ("mini", "air"):
+        folder = ROOT / (node + "-keys")
+        settings = json.loads((ROOT / (node + ".json")).read_text())
+        bindings = []
+        for a in APPS:
+            alias = a["alias"]
+            der = ROOT / f"{a['id']}.der"
+            pub = call(OPENSSL, "rsa", "-inform", "DER", "-in", der,
+                       "-RSAPublicKey_out", "-outform", "DER")
+            pem = call(OPENSSL, "rsa", "-inform", "DER", "-in", der, "-traditional")
+            (folder / alias).write_bytes(pem)
+            (folder / (alias + ".problem")).write_text("")
+            src = dict(region="com", organization="11111111-1111-1111-1111-111111111111",
+                       project="22222222-2222-2222-2222-222222222222",
+                       secret="33333333-3333-3333-3333-33333333333" + str(a["id"]),
+                       public_sha256=hashlib.sha256(pub).hexdigest(),
+                       machine_account="44444444-4444-4444-8444-44444444444" + ("1" if node=="mini" else "2"))
+            bindings.append(dict(provider="bitwarden", alias=alias, source=src))
+        yield node, folder, settings, bindings
+
+
+def exercise_signers():
+    # A fresh election, same protocol and mock API. Keep working fixture keys
+    # for BOTH aliases so a fallback would make a negative assertion fail.
+    for p in PROCS:
+        if p.poll() is None:
+            p.terminate()
+            p.wait()
+    Lab.lose_proof = False
+    Lab.leases.clear()
+    previous = set(Lab.tokens)
+    view = ["gh", "api", "--method", "GET", f"repos/{REPO}", "--jq", ".full_name"]
+    for node, folder, settings, bindings in sdk_settings():
+        one, two = bindings
+        if node == "mini":
+            config = ROOT / "mini.json"
+            for bad in (None, [], [one], [one, one], [one, dict(two, alias="extra")],
+                        [one, dict(provider="keychain", alias="mare")], [one, dict(two, provider="command")], [one, dict(two, command="x")],
+                        *([one, dict(two, source=dict(two["source"], **patch))] for patch in (
+                            dict(secret=one["source"]["secret"]),
+                            dict(public_sha256=one["source"]["public_sha256"]),
+                            dict(command="x"), dict(region="custom"), dict(project="bad"),
+                            dict(region="eu"), dict(organization=two["source"]["project"]),
+                            dict(project=two["source"]["organization"]), dict(machine_account=two["source"]["project"]),
+                            dict(token_file="/forbidden"), dict(machine_account=None),
+                            dict(machine_account="not-a-uuid"), dict(public_sha256="bad")))):
+                write(config, dict(settings, signers=bad))
+                r = sp.run([BIN, "broker"], env=dict(ENV, GH_BROKER_CONFIG=str(config)),
+                           input=frame(node), capture_output=True, timeout=3)
+                assert r.returncode == 77 and not r.stdout and b"synthetic" not in r.stderr
+            print("PASS explicit mappings reject null, incomplete, duplicate, unknown and command options")
+
+        else:
+            # Exercise the SDK's multiline PKCS#8 path on the standby.
+            pkcs8 = call(OPENSSL, "pkcs8", "-topk8", "-nocrypt", "-in", folder / "mare")
+            (folder / "mare").write_bytes(pkcs8)
+        write(ROOT / (node + ".json"), dict(settings, signers=bindings, verify=True, repos="installation"))
+    mini = broker("mini")
+    wait(lambda: all(wire(PORTS[0], app=a["alias"])["role"] == "primary" for a in APPS))
+    broker("air")
+    for a in APPS:
+        assert json.loads(client(*view, app=a["alias"]).stdout)[:2] == ["gh-mini", a["alias"]]
+    folder = ROOT / "mini-keys"
+    issue = folder / "mare.problem"
+    issue.write_text("offline")
+    # No local file change. The bounded hot cache must expire on its own.
+    wait(lambda: wire(PORTS[1], app="mare")["role"] == "primary")
+    assert wire(PORTS[0])["role"] == "standby"
+    assert wire(PORTS[1])["role"] == "primary"
+    assert json.loads(client(*view, app="mare").stdout)[:2] == ["gh-air", "mare"]
+    print("PASS SDK outage fences both aliases on cache expiry, whole group moves to Air")
+    count = len(Lab.grants)
+    def restart(source="mini"):
+        nonlocal mini
+        mini.terminate()
+        mini.wait()
+        mini = broker("mini", source=source)
+
+    def reject():
+        r = client(*view, app="mare", conf="mini", code=77)
+        assert not r.stdout and b"synthetic" not in r.stderr
+
+    reject()
+    for field in ("key", "id", "organization_id", "project_id", "pin", "value", "timeout"):
+        issue.write_text(field)
+        restart()
+        reject()
+    issue.write_text("")
+    restart("air")
+    reject()
+    r = client(*view, conf="mini", code=77)
+    assert not r.stdout and b"synthetic" not in r.stderr
+    assert len(Lab.grants) == count
+    restart()
+    assert json.loads(client(*view, app="mare", conf="mini").stdout)[:2] == ["gh-mini", "mare"]
+    print("PASS new broker needs fresh stdin, simulated SDK rejects wrong host credential")
+    assert json.loads(client(*view, conf="mini").stdout)[:2] == ["gh-mini", "michiru"]
+    assert wire(PORTS[1], app="mare")["role"] == "primary"
+    mini.terminate()
+    mini.wait()
+    wait(lambda: wire(PORTS[1])["role"] == "primary")
+    assert json.loads(client(*view).stdout) == ["gh-air", "michiru", view[1:]]
+    broker("mini")
+    wait(lambda: wire(PORTS[0])["role"] == "standby")
+    assert json.loads(client(*view, app="mare").stdout) == ["gh-air", "mare", view[1:]]
+    minted = set(Lab.tokens) - previous
+    assert len(minted) == 7 and minted <= Lab.revoked and minted <= Lab.proofs
+    print("PASS metadata, pin, credential, timeout and PEM failures deny, no fallback, 7 verified 401s")
+    Lab.lose_proof = True
+    r = client(*view, app="mare", code=77)
+    assert not r.stdout and b"revocation unconfirmed" in r.stderr
+    assert not any(x in (ROOT / "log").read_bytes() for x in
+                   (b"PRIVATE KEY", b"synthetic-control", b"synthetic-mini", b"synthetic-air", b"ghs_"))
+    print("PASS missing 401 withholds SDK-backed result, no sensitive output")
+
+
+def exercise_userspace():
+    """Exercise the deployment pipe and actual worker via a loopback-only nc double."""
+    from unittest.mock import patch
+    deploy = Path(__file__).resolve().parents[1] / "deploy"
+    launch = runpy.run_path(str(deploy / "launch.py"))["launch"]
+    for node, _, cfg, signers in sdk_settings():
+        write(ROOT / (node + ".json"), dict(cfg, signers=signers, verify=True,
+              repos="installation", commands={"gh.api": True}, local_commands={"gh.api": False},
+              tag="tag:eks-worker"))
+    who = ROOT / "tailscale"
+    who.write_text(who.read_text().replace("tag:eks", "tag:eks-worker"))
+    script(ROOT / "labnc", """import sys,socket,threading,pathlib,json
+d=pathlib.Path(__file__).parent
+assert sys.argv[1]=='--socket='+str(d/'lab.sock')
+if sys.argv[2:]==['status','--json']:
+    tags=json.loads((d/'tags').read_text())
+    print(json.dumps(dict(BackendState='Running', Self=dict(Tags=tags,Online=True,ExitNodeOption=False))))
+    sys.exit()
+assert sys.argv[2:4]==['nc','127.0.0.1'] and int(sys.argv[4]) in %r
+with socket.socket(fileno=0) as pipe,socket.create_connection(('127.0.0.1',int(sys.argv[4])),timeout=8) as tcp:
+    def relay(a,b):
+        try:
+            while block:=a.recv(65536):b.sendall(block)
+        finally:b.shutdown(socket.SHUT_WR)
+    threading.Thread(target=relay,args=(pipe,tcp),daemon=True).start()
+    relay(tcp,pipe)
+""" % PORTS)
+    pod = ROOT / "pod"
+    dial = dict(cli=str(ROOT / "labnc"), socket=str(ROOT / "lab.sock"), tag="tag:eks-worker")
+    write(pod, dict(json.loads(pod.read_bytes()), userspace=dial))
+    original = pod.read_bytes()
+    shutil.copy2(deploy / "worker", ROOT / "worker")
+    (ROOT / "bin").mkdir()
+    for tool in ("gh", "git"):
+        (ROOT / "bin" / tool).symlink_to(BIN)
+    apps = ("michiru", "mare")
+
+    def start(name):
+        value = bytearray(frame(name)[2:])
+        popen = sp.Popen
+        with (ROOT / "log").open("ab") as log:
+            with patch.object(sp, "Popen", lambda *a, **kw: popen(*a, stderr=log, **kw)):
+                proc = launch(BIN, ROOT / (name + ".json"), value)
+        PROCS.append(proc)
+        assert not any(value)
+        return proc
+
+    def roles(index, expected):
+        try:
+            return all(wire(PORTS[index], app=a)["role"] == expected for a in apps)
+        except (OSError, struct.error):
+            return False
+
+    def holder(name):
+        with Lab.lock:
+            (key, row), = Lab.leases.items()
+            assert key.endswith("/leases/broker-leader")
+            assert row["spec"]["holderIdentity"].startswith(name + "-")
+            return int(row["metadata"]["resourceVersion"])
+
+    def request(app, host=None):
+        args = ["api", "--method", "GET", "repos/demo/project", "--jq", ".full_name"]
+        r = sp.run([ROOT / "worker", pod, app, "gh", *args], env=ENV, cwd=ROOT,
+                   stdin=sp.DEVNULL, capture_output=True, timeout=20)
+        assert b"ghs_" not in r.stdout + r.stderr
+        if not host:
+            assert r.returncode and not r.stdout
+            return r.stderr
+        assert r.returncode == 0 and json.loads(r.stdout) == ["gh-" + host, app, args]
+
+    mini = start("mini")
+    wait(lambda: roles(0, "primary"))
+    air = start("air")
+    wait(lambda: roles(1, "standby"))
+    before = holder("mini")
+    for tags in ([], ["tag:other"], ["tag:eks-worker", "tag:other"]):
+        write(ROOT / "tags", tags)
+        request("mare")
+        assert not Lab.mints
+    write(ROOT / "tags", ["tag:eks-worker"])
+    print("PASS missing, wrong, extra tags rejected before issuance")
+    fault = ROOT / "whois-fault"
+    for mode in ("gui", "error", "wrong-tag"):
+        fault.write_text(mode)
+        for port_number in PORTS:
+            try:
+                wire(port_number)
+            except (OSError, struct.error):
+                continue
+            raise AssertionError("invalid whois admitted")
+        request("mare")
+        assert not Lab.mints
+    fault.unlink()
+    assert roles(0, "primary") and roles(1, "standby")
+    print("PASS deployment environment forces CLI only for whois, rejects GUI, failed status and wrong tag")
+    for app in apps:
+        request(app, "mini")
+    Lab.lease_down = True
+    wait(lambda: roles(0, "standby"))
+    request("mare")
+    assert len(Lab.mints) == 2
+    mini.terminate()
+    mini.wait(timeout=5)
+    Lab.lease_down = False
+    wait(lambda: roles(1, "primary"))
+    after = holder("air")
+    assert after > before
+    for app in apps:
+        request(app, "air")
+    assert len(Lab.tokens) == len(Lab.mints) == Lab.delete_attempts == 4
+    assert set(Lab.tokens) == Lab.revoked == Lab.proofs
+    assert [a for a, _, _ in Lab.mints] == list(apps * 2)
+    assert all(g == dict(repositories=["project"], permissions={"metadata": "read"})
+               for _, _, g in Lab.mints)
+    print("PASS single Lease loss fenced, same worker both Apps Mini then Air, four mock 401s")
+    mini = start("mini")
+    wait(lambda: roles(0, "standby"))
+    time.sleep(5)
+    assert roles(0, "standby") and roles(1, "primary") and holder("air") > after
+    assert original == pod.read_bytes() and air.poll() is None and mini.poll() is None
+    Lab.lose_proof = True
+    assert b"revocation unconfirmed" in request("mare")
+    assert len(Lab.mints) == 5 and Lab.delete_attempts == 7 and len(Lab.proofs) == 4
+    log = (ROOT / "log").read_bytes()
+    assert not any(t in log for t in (b"ghs_", b"synthetic-", b"PRIVATE KEY"))
+    for app in apps:
+        assert log.count(f"revoked=401 app=demo-{app} repo=demo/project command=gh.api".encode()) == 2
+    print("PASS Mini rejoined standby, missing proof withheld output without replay")
+
+
 with tempfile.TemporaryDirectory(
     prefix="gb.", dir=Path(sys.argv[2]).resolve()
 ) as directory:
@@ -864,11 +1225,12 @@ with tempfile.TemporaryDirectory(
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         configure(server)
-        exercise()
-    except BaseException:
-        if (ROOT / "log").exists():
-            print((ROOT / "log").read_text()[-700:])
-        raise
+        if sys.argv[3:] == ["--group-only"]:
+            exercise_userspace()
+        else:
+            exercise()
+            exercise_installation()
+            exercise_signers()
     finally:
         for p in PROCS:
             if p.poll() is None:

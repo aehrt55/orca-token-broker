@@ -1,6 +1,6 @@
 # Linux worker 下載與發布
 
-[GitHub Releases](https://github.com/aehrt55/orca-token-broker/releases) 中的 `linux-vX.Y.Z` 只提供 Linux musl client。以下以 `linux-v0.1.0` 為例，先確認該版已發布、Release 所列 commit 和 tag 都符合核准的完整 SHA。請固定版本，勿從 latest 推斷架構或版本。Helm Chart 另用 `gh-broker-election-vX.Y.Z`。
+[GitHub Releases](https://github.com/aehrt55/orca-token-broker/releases) 中的 `linux-vX.Y.Z` 只提供 Linux musl client。群組選主必須搭配支援 `group-probe` 的同版 client。以下以 `linux-v0.1.0` 示範下載格式，該版不可用於群組選主，先確認該版已發布、Release 所列 commit 和 tag 都符合核准的完整 SHA。請固定版本，勿從 latest 推斷架構或版本。Helm Chart 另用 `gh-broker-election-vX.Y.Z`。
 
 ## 匿名下載
 

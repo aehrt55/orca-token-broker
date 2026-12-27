@@ -12,6 +12,9 @@ use std::{
 };
 use wire::{Operation, Output, Reply, Request};
 
+trait Transport: Read + Write {}
+impl<T: Read + Write> Transport for T {}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Client {
@@ -23,6 +26,7 @@ pub struct Client {
     #[serde(default)]
     brokers: Vec<SocketAddr>,
     ca: Option<PathBuf>,
+    userspace: Option<userspace::Dialer>,
 }
 impl Client {
     fn request(&self, operation: Operation) -> Result<Request> {
@@ -55,7 +59,10 @@ impl Client {
     pub fn exchange(&self, op: Operation, data: &[u8]) -> Result<Output> {
         let req = self.request(op)?;
         if let Some(path) = &self.socket {
-            ensure!(self.brokers.is_empty(), "choose local socket or Tailnet");
+            ensure!(
+                self.brokers.is_empty() && self.userspace.is_none(),
+                "choose local socket or Tailnet"
+            );
             return exchange(self.local(path)?, &req, data);
         }
         let mut roots = RootCertStore::empty();
@@ -68,19 +75,33 @@ impl Client {
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );
+        // Bind every group probe to the exact App and mapping of this operation.
+        let probe = Request {
+            app: req.app.clone(),
+            mapping: req.mapping.clone(),
+            operation: Operation::Probe,
+        };
         for &addr in &self.brokers {
             ensure!(
                 tail(addr.ip()) && addr.port() >= 1024,
                 "expected Tailnet broker"
             );
             let connect = |secs| -> Result<_> {
+                let connection = ClientConnection::new(tls.clone(), addr.ip().into())?;
+                if let Some(dialer) = &self.userspace {
+                    return Ok(StreamOwned::new(
+                        connection,
+                        Box::new(dialer.connect(addr, secs)?) as Box<dyn Transport>,
+                    ));
+                }
                 let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
                 tcp.set_read_timeout(Some(Duration::from_secs(secs)))?;
                 tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
-                let connection = ClientConnection::new(tls.clone(), addr.ip().into())?;
-                Ok(StreamOwned::new(connection, tcp))
+                Ok(StreamOwned::new(
+                    connection,
+                    Box::new(tcp) as Box<dyn Transport>,
+                ))
             };
-            let probe = self.request(Operation::Probe)?;
             if !connect(10)
                 .and_then(|s| exchange(s, &probe, &[]))
                 .is_ok_and(|r| r.0.role == "primary")
@@ -94,7 +115,7 @@ impl Client {
             };
             return exchange(stream, &req, data);
         }
-        bail!("no healthy primary for this App; operation not sent")
+        bail!("no healthy group primary for this App; operation not sent")
     }
 }
 fn exchange(mut s: impl Read + Write, req: &Request, data: &[u8]) -> Result<Output> {

@@ -224,3 +224,11 @@ fn private_file_permissions() {
     assert!(private_file(&link).is_err());
     assert!(private_file(Path::new("relative")).is_err());
 }
+
+#[test]
+fn group_probe_rejects_old_protocol_and_alias_target() {
+    let old = br#"{"app":"mare","mapping":"test","operation":{"tool":"probe"}}"#;
+    assert!(serde_json::from_slice::<wire::Request>(old).is_err());
+    let old = br#"{"cluster":"demo","region":"local","account":"123456789012","url":"http://127.0.0.1","ca":"","namespace":"lab","aliases":["mare"]}"#;
+    assert!(serde_json::from_slice::<lease::Target>(old).is_err());
+}

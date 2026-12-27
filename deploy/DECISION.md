@@ -1,14 +1,16 @@
 # 兩台 Mac 的選主與人工換證
 
-先從[自備 EKS](EKS.md)或組織核准的 IaC 匯出部署資料，擇一使用。兩機各有自己的 Roles Anywhere 身分，每個 App 只有一筆 Kubernetes Lease。AWS session 與 EKS token 由短程式定期換發。機器葉憑證由人員簽發與更新。無自動發證服務。
+先從[自備 EKS](EKS.md)或組織核准的 IaC 匯出部署資料，擇一使用。兩機各有自己的 Roles Anywhere 身分，所有 App 共用一筆 Kubernetes Lease。AWS session 與 EKS token 由短程式定期換發。機器葉憑證由人員簽發與更新。無自動發證服務。
 
 ## 檔案界線
 
-- 同一份 `target.json` 原檔交給兩機。欄位為 `cluster, region, account, url, ca, namespace, aliases`，其中 `ca` 是 DescribeCluster 的 base64 PEM。維運者另路比對 SHA-256。`aliases` 須等於兩機 App 清單的別名集合。每機只收自己的 `identity.json`，欄位為 `node, subject, group, role, anchor, profile`。後三項是公開 ARN。
+- 同一份 `target.json` 原檔交給兩機。欄位為 `cluster, region, account, url, ca, namespace, lease_name`，其中 `ca` 是 DescribeCluster 的 base64 PEM。維運者另路比對 SHA-256。`lease_name` 固定為 `broker-leader`。App 清單另以 mapping 摘要核對。每機只收自己的 `identity.json`，欄位為 `node, subject, group, role, anchor, profile`。後三項是公開 ARN。
 - [broker.json](broker.example.json) 的 `lease` 只填 `target` 絕對路徑、本機 `node` 及 `token` 絕對路徑（檔名固定 `lease-token`）。每台獨立私有目錄 `private` 放 `identity.json`、本機 `machine.key`、經核對的該機專用簽發 CA 公開檔 `issuer.pem`。此處的 CA 和金鑰與 GitHub App、EKS API CA、Broker TLS 相互獨立。兩機不共用私鑰。目錄為服務帳號所有且 0700，檔案 0600，使用絕對路徑，禁止 symlink。不要放在同步目錄、版控、worker 或終端記錄中。
 - 以下從發行目錄執行。`broker`、`private`、`candidate` 由維運者給定，候選檔須位於受保護路徑。`--aws`、`--openssl`、`--helper` 可替換為各機受信任的 AWS CLI v2、OpenSSL 3+、[AWS signing helper](https://docs.aws.amazon.com/rolesanywhere/latest/userguide/credential-helper.html) 絕對路徑。同步更新排程參數。禁用 shell 追蹤及 AWS debug。
 
 ## 首次啟用
+
+新機啟用會從本機 `signers` 逐一核對舊 `gh-broker-<alias>` 的 get 和 update 均已拒絕，包含只有一個舊別名仍可寫入的情形。已從設定移除的舊別名須由維運依遷移前清單另查。群組租約與授權不依別名建立。
 
 1. 以一次性、限該叢集 `eks:DescribeCluster` 的操作者授權執行 `preflight`。核對 ACTIVE、叢集名、帳號與區域組成的 ARN、endpoint、CA。成功後保存在地 `checked` 摘要。共用設定任一位元或機名變更即須重驗。此檢查不會建立授權。結束操作者工作階段，勿將個人 profile、憑證或管理員環境交給 Broker 或排程。
 
@@ -27,7 +29,7 @@ cn=$(jq -er .subject "$private/identity.json")
 openssl req -new -sha256 -key "$private/machine.key" -subj "/CN=$cn" -out "$private/request.csr"
 ```
 
-3. 核對交回的候選 PEM 指紋及有效期。`activate` 用私有暫存副本檢查簽發鏈、有效期、非 CA、精確 CN 與金鑰，先用候選申請 900 秒 session、[EKS token](https://docs.aws.amazon.com/cli/latest/reference/eks/get-token.html)，再經指定 CA 驗證 SelfSubjectReview 的角色、群組與各 Lease 的 GET，並檢查[最小權限](EKS.md#驗收與撤回)。驗證成功才依序原子替換葉憑證與 token。兩檔各自原子更新，如在兩次 rename 之間中斷，先核對現行葉憑證並重跑 `refresh`。舊 token 仍有自己的時限。
+3. 核對交回的候選 PEM 指紋及有效期。`activate` 用私有暫存副本檢查簽發鏈、有效期、非 CA、精確 CN 與金鑰，先用候選申請 900 秒 session、[EKS token](https://docs.aws.amazon.com/cli/latest/reference/eks/get-token.html)，再經指定 CA 驗證 SelfSubjectReview 的角色、群組與該 Lease 的 GET，並檢查[最小權限](EKS.md#驗收與撤回)。驗證成功才依序原子替換葉憑證與 token。兩檔各自原子更新，如在兩次 rename 之間中斷，先核對現行葉憑證並重跑 `refresh`。舊 token 仍有自己的時限。
 
 ```sh
 python3 -IB deploy/refresh-lease.py activate "$broker" "$candidate"
