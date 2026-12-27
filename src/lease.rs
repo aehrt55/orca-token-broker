@@ -1,4 +1,4 @@
-//! A pre-created Kubernetes Lease per alias. Only the Macs can get/update it.
+//! One pre-created Kubernetes Lease for the whole Broker. Only the Macs can get/update it.
 //! Takeover uses elapsed time observing one resourceVersion, never a peer clock.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -30,7 +30,7 @@ pub struct Target {
     url: String,
     namespace: String,
     ca: String,
-    pub aliases: Vec<String>,
+    lease_name: String,
 }
 
 impl Authority {
@@ -38,7 +38,8 @@ impl Authority {
         let raw = read_limit(private_file(&self.target)?, 64 << 10)?;
         let target: Target = serde_json::from_slice(&raw)?;
         ensure!(
-            policy::atom(&target.cluster)
+            target.lease_name == "broker-leader"
+                && policy::atom(&target.cluster)
                 && policy::atom(&target.region)
                 && target.account.len() == 12
                 && target.account.bytes().all(|v| v.is_ascii_digit())
@@ -66,10 +67,15 @@ pub struct Lease {
     holder: String,
     binding: String,
     renewed: Mutex<Option<Instant>>,
-    healthy: Mutex<Option<Instant>>,
+    healthy: Mutex<std::collections::BTreeMap<String, Option<Instant>>>,
 }
 impl Lease {
-    pub fn new(local: &Authority, c: &Target, binding: &str, alias: &str) -> Result<Self> {
+    pub fn new<'a>(
+        local: &Authority,
+        c: &Target,
+        binding: &str,
+        aliases: impl Iterator<Item = &'a String>,
+    ) -> Result<Self> {
         let u = reqwest::Url::parse(&c.url)?;
         ensure!(
             u.path() == "/"
@@ -101,13 +107,13 @@ impl Lease {
         Ok(Self {
             client: builder.build()?,
             url: format!(
-                "{}apis/coordination.k8s.io/v1/namespaces/{}/leases/gh-broker-{alias}",
-                u, c.namespace
+                "{}apis/coordination.k8s.io/v1/namespaces/{}/leases/{}",
+                u, c.namespace, c.lease_name
             ),
             token: local.token.clone(),
             binding: binding.to_owned(),
             holder: format!("{node}-{}", wire::nonce()?),
-            healthy: Mutex::new(None),
+            healthy: Mutex::new(aliases.map(|a| (a.clone(), None)).collect()),
             renewed: Mutex::new(None),
         })
     }
@@ -133,10 +139,11 @@ impl Lease {
     }
     fn ready(&self) -> bool {
         let limit = Duration::from_secs(if cfg!(feature = "lab") { 6 } else { 15 });
-        self.healthy
-            .lock()
-            .unwrap()
-            .is_some_and(|t| t.elapsed() < limit)
+        let health = self.healthy.lock().unwrap();
+        !health.is_empty()
+            && health
+                .values()
+                .all(|stamp| stamp.is_some_and(|t| t.elapsed() < limit))
     }
     fn fresh(&self) -> bool {
         self.ready()
@@ -155,10 +162,10 @@ impl Lease {
         );
         Ok(())
     }
-    // Never hold a lease mutex during Keychain or HTTP work. A stuck health
+    // Never hold a lease mutex during signer or HTTP work. A stuck health
     // thread expires independently, and a failed check immediately fences us.
     fn health(state: Arc<State>, alias: String) {
-        let lease = &state.leases[&alias];
+        let lease = &state.lease;
         let app = &state.apps[&alias];
         let mut authenticated: Option<Instant> = None;
         let refresh = Duration::from_secs(if cfg!(feature = "lab") { 4 } else { 60 });
@@ -167,27 +174,31 @@ impl Lease {
             let ok = if authenticated.is_none_or(|t| t.elapsed() >= refresh) {
                 let result = state
                     .github
-                    .authenticate(&state.settings, app, Duration::from_secs(3))
+                    .authenticate(&state.settings, app, Duration::from_secs(3), None)
                     .is_ok();
                 authenticated = result.then_some(start);
                 result
             } else {
-                github::sign(&state.settings, app).is_ok()
+                state.github.sign(app).is_ok()
             };
             if !ok {
                 authenticated = None;
                 eprintln!("app={alias} signing health unavailable");
             }
-            *lease.healthy.lock().unwrap() = ok.then_some(start);
+            *lease.healthy.lock().unwrap().get_mut(&alias).unwrap() = ok.then_some(start);
             thread::sleep(Duration::from_secs(TTL / 4).saturating_sub(start.elapsed()));
         }
     }
-    pub fn monitor(state: Arc<State>, alias: String) {
-        let lease = &state.leases[&alias];
+    pub fn monitor(state: Arc<State>) {
+        let lease = &state.lease;
         let mut last = (String::new(), Instant::now());
-        let check_state = state.clone();
-        let check_alias = alias.clone();
-        thread::spawn(move || Self::health(check_state, check_alias));
+        // Check each signer independently. All must be fresh for the single
+        // holder to renew or serve any remote request.
+        for alias in state.apps.keys() {
+            let check_state = state.clone();
+            let check_alias = alias.clone();
+            thread::spawn(move || Self::health(check_state, check_alias));
+        }
         let mut previous = false;
         loop {
             let tick = Instant::now();
@@ -233,17 +244,14 @@ impl Lease {
             };
 
             if !renew().unwrap_or_else(|_| {
-                eprintln!("app={alias} cross-machine lease or signing health unavailable");
+                eprintln!("group cross-machine lease or signing health unavailable");
                 false
             }) {
                 *lease.renewed.lock().unwrap() = None;
             }
             let current = lease.fresh();
             if previous != current {
-                eprintln!(
-                    "app={alias} role={}",
-                    if current { "primary" } else { "standby" }
-                );
+                eprintln!("group role={}", if current { "primary" } else { "standby" });
             }
             previous = current;
             thread::sleep(Duration::from_secs(TTL / 4).saturating_sub(tick.elapsed()));

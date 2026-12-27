@@ -4,6 +4,8 @@ mod git;
 mod github;
 mod lease;
 mod policy;
+mod signer;
+mod userspace;
 mod wire;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -90,10 +92,11 @@ fn run() -> Result<i32> {
         args.insert(0, name.into());
     }
     let mode = match args.first().map(String::as_str) {
+        Some("forward") if args.len() == 1 => return client::forward(),
         Some("broker" | "client") => args.remove(0),
         Some("--help" | "-h") => {
             println!(
-                "GH_BROKER_CONFIG=/absolute/config.json gh-broker broker\nGH_BROKER_APP=alias gh-broker client git|gh ARGS...\nOmit mode with GH_BROKER_MODE=broker|client."
+                "GH_BROKER_CONFIG=/absolute/config.json gh-broker broker  (requires deployment pipe on stdin)\nGH_BROKER_APP=alias gh-broker client git|gh ARGS...\nOmit mode with GH_BROKER_MODE=broker|client."
             );
             return Ok(0);
         }

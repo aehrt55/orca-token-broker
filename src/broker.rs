@@ -33,16 +33,51 @@ pub struct App {
     pub id: u64,
     pub install: u64,
 }
+// A list (including []) never opts in to installation-wide discovery.
+// Reject missing, null, wildcard, object and unknown modes at deserialization.
+enum Repositories {
+    List(Vec<String>),
+    Installation,
+}
+
+impl<'de> Deserialize<'de> for Repositories {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Input {
+            List(Vec<String>),
+            Mode(String),
+        }
+        match Input::deserialize(d)? {
+            Input::List(names) => Ok(Self::List(names)),
+            Input::Mode(mode) if mode == "installation" => Ok(Self::Installation),
+            _ => Err(serde::de::Error::custom("unknown repository policy")),
+        }
+    }
+}
+
+impl Repositories {
+    fn allows(&self, owner: &str, repo: &str) -> bool {
+        match self {
+            Self::List(names) => names.iter().any(|name| name == repo),
+            // policy::plan has already canonicalized the full owner/name.
+            // GitHub must still confirm membership before each mint.
+            Self::Installation => repo
+                .split_once('/')
+                .is_some_and(|(org, _)| org.eq_ignore_ascii_case(owner)),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub owner: String,
     pub owner_id: u64,
-    pub service_prefix: String,
-    pub access_group: String,
+    pub signers: Vec<signer::Binding>,
     apps: PathBuf,
     mapping: String,
-    repos: Vec<String>,
+    repos: Repositories,
     commands: BTreeMap<String, bool>,
     #[serde(default)]
     local_commands: BTreeMap<String, bool>,
@@ -61,11 +96,29 @@ pub struct Settings {
     #[cfg(feature = "lab")]
     pub lab_keys: PathBuf,
 }
+fn profile_matches(
+    enabled: &BTreeMap<String, bool>,
+    local: &BTreeMap<String, bool>,
+    names: &[String],
+) -> bool {
+    !names.is_empty()
+        && names.len() == enabled.len()
+        && names.len() == local.len()
+        && names.iter().collect::<HashSet<_>>().len() == names.len()
+        && names
+            .iter()
+            .all(|n| enabled.get(n) == Some(&true) && local.get(n) == Some(&false))
+}
+impl Settings {
+    pub fn installation_scoped(&self) -> bool {
+        matches!(self.repos, Repositories::Installation)
+    }
+}
 pub struct State {
     pub settings: Settings,
     pub github: Github,
     pub apps: BTreeMap<String, App>,
-    pub leases: BTreeMap<String, Lease>,
+    pub lease: Lease,
 }
 impl State {
     fn init(s: Settings) -> Result<Self> {
@@ -73,26 +126,21 @@ impl State {
             cfg!(any(target_os = "macos", feature = "lab")),
             "broker requires macOS"
         );
-        ensure!(
-            policy::atom(&s.owner)
-                && s.owner_id > 0
-                && !s.service_prefix.is_empty()
-                && !s.access_group.is_empty(),
-            "invalid account"
-        );
+        ensure!(policy::atom(&s.owner) && s.owner_id > 0, "invalid account");
         ensure!(
             tail(s.listen.ip()) && s.listen.port() >= 1024 && s.tag.starts_with("tag:"),
             "invalid listener"
         );
-        #[cfg(all(target_os = "macos", not(feature = "lab")))]
-        github::check_signature(&s.access_group)?;
+        let credential = signer::startup()?;
         official(&s.gh)?;
         official(&s.tailscale)?;
-        for r in &s.repos {
-            ensure!(
-                policy::repo(r)? == *r && r.starts_with(&format!("{}/", s.owner)),
-                "invalid allowed repository"
-            );
+        if let Repositories::List(names) = &s.repos {
+            for r in names {
+                ensure!(
+                    policy::repo(r)? == *r && r.starts_with(&format!("{}/", s.owner)),
+                    "invalid allowed repository"
+                );
+            }
         }
         let data = fs::read(&s.apps)?;
         let hash = ring::digest::digest(&ring::digest::SHA256, &data);
@@ -100,7 +148,6 @@ impl State {
         ensure!(s.mapping == digest, "app mapping mismatch");
         let mut apps = BTreeMap::new();
         let (target, binding) = s.lease.load()?;
-        let mut leases = BTreeMap::new();
         let mut ids = HashSet::new();
         let mut installs = HashSet::new();
         let mut clients = HashSet::new();
@@ -121,28 +168,21 @@ impl State {
                     && slugs.insert(a.slug.clone()),
                 "invalid or duplicate App"
             );
-            leases.insert(
-                a.alias.clone(),
-                Lease::new(&s.lease, &target, &binding, &a.alias)?,
-            );
             ensure!(apps.insert(a.alias.clone(), a).is_none(), "duplicate alias");
         }
-        ensure!(
-            !apps.is_empty()
-                && apps.len() == target.aliases.len()
-                && apps.keys().all(|k| target.aliases.contains(k)),
-            "Lease and App aliases must match"
-        );
+        ensure!(!apps.is_empty(), "at least one App is required");
+        let lease = Lease::new(&s.lease, &target, &binding, apps.keys())?;
         Ok(Self {
-            github: Github::new(&s)?,
+            github: Github::new(&s, &apps, credential)?,
             settings: s,
             apps,
-            leases,
+            lease,
         })
     }
     fn allowed(&self, peer: SocketAddr) -> Result<()> {
         ensure!(tail(peer.ip()), "not Tailnet");
         let mut child = official(&self.settings.tailscale)?
+            .env("TAILSCALE_BE_CLI", "1")
             .args(["whois", "--json", &peer.to_string()])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -176,8 +216,17 @@ impl State {
         let s = &self.settings;
         ensure!(req.mapping == s.mapping, "wrong mapping");
         let app = self.apps.get(&req.app).context("unsupported App")?;
-        let lease = &self.leases[&req.app];
-        if matches!(req.operation, Operation::Probe) {
+        let lease = &self.lease;
+        if let Operation::Profile { verify, commands } = &req.operation {
+            ensure!(
+                remote.is_some()
+                    && *verify == s.verify
+                    && s.installation_scoped()
+                    && profile_matches(&s.commands, &s.local_commands, commands),
+                "unexpected profile"
+            );
+        }
+        if matches!(req.operation, Operation::Probe | Operation::Profile { .. }) {
             ensure!(body.is_empty(), "bad probe");
             let role = if remote.is_none() {
                 "local"
@@ -196,7 +245,7 @@ impl State {
             ));
         }
         let p = policy::plan(&req.operation)?;
-        ensure!(s.repos.contains(&p.repo), "repository denied");
+        ensure!(s.repos.allows(&s.owner, &p.repo), "repository denied");
         let local = remote
             .is_none()
             .then(|| s.local_commands.get(&p.command))
@@ -345,7 +394,7 @@ fn dispatch(count: &Arc<AtomicUsize>, f: impl FnOnce() -> Result<()> + Send + 's
         eprintln!("connection worker unavailable");
     }
 }
-pub fn serve(settings: Settings) -> Result<i32> {
+fn start(settings: Settings) -> Result<State> {
     // No core dumps, sockets private even during bind.
     unsafe {
         libc::umask(0o077);
@@ -360,7 +409,11 @@ pub fn serve(settings: Settings) -> Result<i32> {
             "core dumps"
         );
     }
-    let state = Arc::new(State::init(settings)?);
+    State::init(settings)
+}
+
+pub fn serve(settings: Settings) -> Result<i32> {
+    let state = Arc::new(start(settings)?);
     let s = &state.settings;
     let tls = Arc::new(
         ServerConfig::builder_with_provider(wire::provider())
@@ -418,9 +471,9 @@ pub fn serve(settings: Settings) -> Result<i32> {
     // Serve local work while waiting for the Tailnet interface. A node
     // without a listening TCP socket cannot acquire or renew a lease.
     let tcp = bind(|| TcpListener::bind(s.listen))?;
-    for alias in state.apps.keys().cloned() {
+    {
         let state = state.clone();
-        thread::spawn(move || Lease::monitor(state, alias));
+        thread::spawn(move || Lease::monitor(state));
     }
     let limit = Arc::new(AtomicUsize::new(0));
     loop {
@@ -441,6 +494,42 @@ pub fn serve(settings: Settings) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_probe_requires_exact_remote_only_permissions() {
+        let names = vec!["git.read".to_string(), "gh.api".to_string()];
+        let yes = BTreeMap::from([(names[0].clone(), true), (names[1].clone(), true)]);
+        let no = BTreeMap::from([(names[0].clone(), false), (names[1].clone(), false)]);
+        assert!(profile_matches(&yes, &no, &names));
+        assert!(!profile_matches(&yes, &yes, &names));
+        assert!(!profile_matches(&yes, &no, &names[..1]));
+        assert!(!profile_matches(
+            &yes,
+            &no,
+            &[names[0].clone(), names[0].clone()]
+        ));
+    }
+    #[test]
+    fn repository_scope_is_explicit() {
+        let parse = serde_json::from_str::<Repositories>;
+        for bad in [
+            "null",
+            "42",
+            "true",
+            r#""*""#,
+            r#""all""#,
+            r#"{"installation":null}"#,
+            r#""INSTALLATION""#,
+        ] {
+            assert!(parse(bad).is_err());
+        }
+        assert!(!parse("[]").unwrap().allows("demo", "demo/project"));
+        let old = parse(r#"["demo/project"]"#).unwrap();
+        assert!(old.allows("demo", "demo/project"));
+        assert!(!old.allows("demo", "demo/second"));
+        let installed = parse(r#""installation""#).unwrap();
+        assert!(installed.allows("Demo", "demo/second"));
+        assert!(!installed.allows("demo", "demo-other/project"));
+    }
     #[test]
     fn listener_recovers() {
         let mut n = 0;

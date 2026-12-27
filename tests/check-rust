@@ -9,8 +9,8 @@ fi
 scratch=$(cd "$1" && pwd -P)
 unset GH_TOKEN GITHUB_TOKEN GH_BROKER_CONFIG GH_BROKER_MODE GH_BROKER_APP LAB_POD_BIN LAB_POD_IMAGE
 cargo fmt --check
-python3 -IB tests/deploy.py
 python3 -IB tests/refresh.py "$scratch"
+python3 -IBS tests/session.py "$scratch"
 if [[ $(uname -s) = Darwin ]]; then tests/check-mac "$scratch"; fi
 for options in "" "--all-features"; do
     cargo clippy --locked --all-targets $options -- -D warnings
@@ -26,3 +26,4 @@ if [[ $# -gt 1 ]]; then
       -v "$LAB_POD_BIN:/gh-broker:ro" "$2" python3 -IB /src/tests/rust_lab.py /gh-broker /lab
 fi
 python3 -IB tests/rust_lab.py target/lab/debug/gh-broker "$scratch"
+python3 -IBS tests/rust_lab.py target/lab/debug/gh-broker "$scratch" --group-only

@@ -66,9 +66,11 @@ class Connection:
         if path.endswith("/selfsubjectaccessreviews"):
             attrs = json.loads(body)["spec"]["resourceAttributes"]
             assert method == "POST" and attrs["namespace"] == target["namespace"]
-            allow = (attrs["resource"] == "leases" and attrs["verb"] == "update" and
-                     attrs.get("name") in ["gh-broker-" + alias for alias in target["aliases"]])
-            self.data = dict(status=dict(allowed=allow or overprivileged))
+            allow = (attrs["resource"] == "leases" and attrs["verb"] in ("get", "update") and
+                     attrs.get("name") == "broker-leader")
+            residual = (legacy_grant is not None and attrs["resource"] == "leases"
+                        and (attrs.get("name"), attrs["verb"]) == legacy_grant)
+            self.data = dict(status=dict(allowed=allow or overprivileged or residual))
         elif method == "POST":
             assert path.endswith("/selfsubjectreviews")
             self.data = dict(status=dict(userInfo=dict(username="arn:fixture/" + name + "/session",
@@ -135,8 +137,13 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as tmp, \
     groups = [json.loads((out / ("node-" + n + ".json")).read_bytes())["group"]
               for n in example["anchors"]]
     assert len(set(groups)) == 2
-    assert values == dict(aliases=example["aliases"], groups=sorted(groups))
+    assert values == dict(groups=sorted(groups))
     assert not (out / "election.json").exists()
+    for bad in [dict(example, aliases=["old"]),dict(example, lease_name="gh-broker-mare")]:
+        invalid=home / "legacy.json"
+        invalid.write_text(json.dumps(bad))
+        assert subprocess.run(command[:3]+[invalid,home/"invalid"], input=json.dumps(dict(cluster=sample)).encode(),capture_output=True).returncode != 0
+        assert not (home/"invalid").exists()
     long = dict(example, cluster="My_Cluster" + "x" * 90)
     data = dict(sample, name=long["cluster"], arn="arn:aws:eks:{region}:{account}:cluster/{cluster}".format(**long))
     runpy.run_path(deploy / "render-eks.py")["render"](long, data, home / "long")
@@ -145,10 +152,11 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as tmp, \
     for cluster, region, node in (("one", "us-east-1", "mini"), ("two", "us-west-2", "mini"),
                                   ("two", "us-west-2", "air"),
                                   *((example["cluster"], example["region"], n) for n in example["anchors"])):
-        broker.write_text(json.dumps(dict(lease=dict(target=str(shared), token=str(token), node=node))))
+        broker.write_text(json.dumps(dict(signers=[dict(alias="first"), dict(alias="second")],
+                                          lease=dict(target=str(shared), token=str(token), node=node))))
         reminders = []
         (home / ".warned").unlink(missing_ok=True)
-        target = dict(cluster=cluster, account=account, region=region, ca=ca, aliases=["red", "blue"],
+        target = dict(cluster=cluster, account=account, region=region, ca=ca, lease_name="broker-leader",
                       url="https://" + cluster + ".invalid", namespace="ns-" + cluster)
         shared.write_text(json.dumps(target))
         name = group = "gh-broker-" + cluster + "-" + node
@@ -187,6 +195,7 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as tmp, \
         leaf(second, name, key, 90)
         expected, minutes, sts_minutes, prefix = first, 14, 15, "k8s-aws-v1."
         seen = set()
+        legacy_grant = None
         overprivileged = False
         with contextlib.redirect_stderr(io.StringIO()) as warnings:
             execute("activate", broker, first)
@@ -194,7 +203,7 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as tmp, \
             execute("refresh", broker)
             execute("refresh", broker)
         assert len(reminders) == 1 and warnings.getvalue().count("within 30 days") == 4
-        assert seen == {"gh-broker-" + alias for alias in target["aliases"]}
+        assert seen == {"broker-leader"}
         saved = token.read_bytes()
         assert saved == hashlib.sha256(shared.read_bytes() + b"\0" + node.encode()).hexdigest().encode() + b"\n" + (prefix + str(sequence)).encode()
         assert token.stat().st_mode & 0o777 == 0o600
@@ -213,6 +222,9 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as tmp, \
         overprivileged = True
         reject("activate", broker, second)
         overprivileged = False
+        for legacy_grant in [("gh-broker-first", "get"), ("gh-broker-second", "update")]:
+            reject("activate", broker, second)
+        legacy_grant = None
         for minutes, sts_minutes, prefix in [(2, 15, prefix), (120, 15, prefix), (14, 60, prefix),
                                              (14, 15, "k8s-aws-v1.bad value")]:
             reject("activate", broker, second)
@@ -230,4 +242,4 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as tmp, \
         home.chmod(0o755)
         reject("refresh", broker)
         home.chmod(0o700)
-        print("PASS", node, cluster, "target, AWS mismatch rejection, manual leaf replacement, warning, isolated STS and EKS rotation")
+        print("PASS", node, cluster, "target, AWS mismatch rejection, manual leaf replacement, warning, legacy grants rejected, isolated STS and EKS rotation")

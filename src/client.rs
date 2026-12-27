@@ -12,6 +12,9 @@ use std::{
 };
 use wire::{Operation, Output, Reply, Request};
 
+trait Transport: Read + Write {}
+impl<T: Read + Write> Transport for T {}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Client {
@@ -23,6 +26,7 @@ pub struct Client {
     #[serde(default)]
     brokers: Vec<SocketAddr>,
     ca: Option<PathBuf>,
+    userspace: Option<userspace::Dialer>,
 }
 impl Client {
     fn request(&self, operation: Operation) -> Result<Request> {
@@ -55,7 +59,10 @@ impl Client {
     pub fn exchange(&self, op: Operation, data: &[u8]) -> Result<Output> {
         let req = self.request(op)?;
         if let Some(path) = &self.socket {
-            ensure!(self.brokers.is_empty(), "choose local socket or Tailnet");
+            ensure!(
+                self.brokers.is_empty() && self.userspace.is_none(),
+                "choose local socket or Tailnet"
+            );
             return exchange(self.local(path)?, &req, data);
         }
         let mut roots = RootCertStore::empty();
@@ -68,19 +75,33 @@ impl Client {
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );
+        // Bind every group probe to the exact App and mapping of this operation.
+        let probe = Request {
+            app: req.app.clone(),
+            mapping: req.mapping.clone(),
+            operation: Operation::Probe,
+        };
         for &addr in &self.brokers {
             ensure!(
                 tail(addr.ip()) && addr.port() >= 1024,
                 "expected Tailnet broker"
             );
             let connect = |secs| -> Result<_> {
+                let connection = ClientConnection::new(tls.clone(), addr.ip().into())?;
+                if let Some(dialer) = &self.userspace {
+                    return Ok(StreamOwned::new(
+                        connection,
+                        Box::new(dialer.connect(addr, secs)?) as Box<dyn Transport>,
+                    ));
+                }
                 let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
                 tcp.set_read_timeout(Some(Duration::from_secs(secs)))?;
                 tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
-                let connection = ClientConnection::new(tls.clone(), addr.ip().into())?;
-                Ok(StreamOwned::new(connection, tcp))
+                Ok(StreamOwned::new(
+                    connection,
+                    Box::new(tcp) as Box<dyn Transport>,
+                ))
             };
-            let probe = self.request(Operation::Probe)?;
             if !connect(10)
                 .and_then(|s| exchange(s, &probe, &[]))
                 .is_ok_and(|r| r.0.role == "primary")
@@ -94,7 +115,7 @@ impl Client {
             };
             return exchange(stream, &req, data);
         }
-        bail!("no healthy primary for this App; operation not sent")
+        bail!("no healthy group primary for this App; operation not sent")
     }
 }
 fn exchange(mut s: impl Read + Write, req: &Request, data: &[u8]) -> Result<Output> {
@@ -154,4 +175,82 @@ pub fn run(tool: String, mut args: Vec<String>) -> Result<i32> {
     io::stdout().write_all(&o)?;
     io::stderr().write_all(&e)?;
     Ok(h.status)
+}
+
+// A trusted deployment controller has already bound this invocation to one task.
+// Read one typed request only. Never interpret a worker path or command as a local
+// executable here. The remote Broker still derives and enforces its own policy.
+fn validate_frame(c: &Client, req: &Request, app: &str, commands: &str, body: &[u8]) -> Result<()> {
+    ensure!(
+        c.socket.is_none() && c.userspace.is_some() && !c.brokers.is_empty(),
+        "forward requires a userspace deployment"
+    );
+    ensure!(
+        policy::atom(app) && req.app == app && req.mapping == c.mapping,
+        "task binding mismatch"
+    );
+    let plan = policy::plan(&req.operation)?;
+    ensure!(
+        commands.split(',').any(|name| name == plan.command),
+        "task command denied"
+    );
+    if matches!(req.operation, Operation::Gh { .. }) {
+        ensure!(
+            plan.input.map_or(body.is_empty(), |(_, path)| path == "-"),
+            "unexpected task input"
+        );
+    }
+    Ok(())
+}
+
+pub fn forward() -> Result<i32> {
+    let c: Client = config()?;
+    let app = env::var("GH_BROKER_APP")?;
+    let commands = env::var("GH_BROKER_COMMANDS")?;
+    let mut input = io::stdin().lock();
+    let (req, body, _) = wire::recv::<Request>(&mut input, INPUT)?;
+    ensure!(input.read(&mut [0u8])? == 0, "multiple task requests");
+    validate_frame(&c, &req, &app, &commands, &body)?;
+    let Output(reply, out, err) = c.exchange(req.operation, &body)?;
+    wire::send(io::stdout().lock(), &reply, &out, &err)?;
+    Ok(0)
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+    #[test]
+    fn one_task_multiple_repos_explicit_commands() {
+        let mut c: Client = serde_json::from_value(serde_json::json!({
+            "git":"/usr/bin/git","gh":"/usr/bin/gh","mapping":"pinned","scratch":"/work",
+            "userspace":{"cli":"/cli","socket":"/sock","tag":"tag:worker"},
+            "brokers":["100.64.1.10:8743"],"ca":"/ca"
+        }))
+        .unwrap();
+        let mut r = Request {
+            app: "alpha".into(),
+            mapping: "pinned".into(),
+            operation: Operation::Gh {
+                args: vec!["pr".into(), "list".into(), "-R".into(), "example/a".into()],
+                origin: String::new(),
+            },
+        };
+        let allowed = "gh.pr.list,git.read";
+        assert!(validate_frame(&c, &r, "alpha", allowed, b"").is_ok());
+        assert!(validate_frame(&c, &r, "beta", allowed, b"").is_err());
+        assert!(validate_frame(&c, &r, "alpha", allowed, b"unexpected").is_err());
+        assert!(validate_frame(&c, &r, "alpha", "gh.pr.list.extra", b"").is_err());
+        r.operation = Operation::Git {
+            repo: "example/b".into(),
+            route: "git-upload-pack".into(),
+            version: "version=2".into(),
+            workflows: false,
+        };
+        assert!(validate_frame(&c, &r, "alpha", allowed, b"pack").is_ok());
+        r.mapping = "changed".into();
+        assert!(validate_frame(&c, &r, "alpha", allowed, b"pack").is_err());
+        r.mapping = "pinned".into();
+        c.socket = Some("/other".into());
+        assert!(validate_frame(&c, &r, "alpha", allowed, b"pack").is_err());
+    }
 }

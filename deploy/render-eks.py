@@ -13,7 +13,7 @@ require = checks["require"]
 def render(source, cluster, out):
     settings = dict(source)
     anchors = settings.pop("anchors")
-    require(set(settings) == {"cluster", "region", "account", "namespace", "aliases"})
+    require(set(settings) == {"cluster", "region", "account", "namespace", "lease_name"})
     require(len(anchors) == len(set(anchors.values())) == 2)
     require(cluster["accessConfig"]["authenticationMode"] in ("API", "API_AND_CONFIG_MAP"))
     t = dict(settings, url=cluster["endpoint"], ca=cluster["certificateAuthority"]["data"])
@@ -34,7 +34,7 @@ def render(source, cluster, out):
                 "aws:SourceAccount": t["account"], "aws:PrincipalTag/x509Subject/CN": name}))])
         groups.append(name)
     # Helm is the sole installer of the namespaced election objects.
-    files["election.values.json"] = dict(aliases=t["aliases"], groups=sorted(groups))
+    files["election.values.json"] = dict(groups=sorted(groups))
     out.mkdir(mode=0o700)
     for name, data in files.items():
         (out / name).write_text(json.dumps(data, indent=2) + "\n")
