@@ -126,10 +126,14 @@ def validate_leaf(cert, home, name, env):
     key = home / "machine.key"
     issuer = home / "issuer.pem"
     private(key)
-    private(issuer)
+    # Trust only the independently enrolled direct issuer. A dedicated intermediate
+    # need not ship its organization's root or confer trust on its sibling CAs.
+    authority = private(issuer)
+    require(authority.count(b"-----BEGIN ") == 1 and authority.startswith(b"-----BEGIN CERTIFICATE-----"))
+    require(b"CA:TRUE" in run(SSL, "x509", "-in", issuer, "-noout", "-ext", "basicConstraints", env=env))
     pem = private(cert)
     require(pem.count(b"-----BEGIN ") == 1 and pem.startswith(b"-----BEGIN CERTIFICATE-----"))
-    run(SSL, "verify", "-no-CApath", "-no-CAstore", "-CAfile", issuer, "-purpose",
+    run(SSL, "verify", "-partial_chain", "-trusted", issuer, "-purpose",
         "sslclient", cert, env=env)
     x509 = (SSL, "x509", "-in", cert, "-noout")
     require(run(*x509, "-subject", "-nameopt", "RFC2253", env=env).strip()

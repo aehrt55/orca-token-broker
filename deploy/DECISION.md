@@ -45,3 +45,5 @@ python3 -IB deploy/refresh-lease.py refresh "$broker"
 - 先更新 standby，保留舊葉的受保護副本。沿用未受損的本機金鑰重做 CSR，重跑 `activate`、`check` 和 `refresh`，觀察兩輪再更新另一台。失敗時驗證舊檔未變。若已切換且舊葉仍有效、可信、未撤銷，用其副本重跑 `activate`。如換金鑰，改用新的整套私有目錄，停該機排程及 Broker 後才換本機設定並重驗。不可直接覆寫線上 key。
 - 撤權時先排空該機，停止 Broker 並 `launchctl bootout "gui/$(id -u)" "$plist"`。由部署擁有者撤該機 RoleBinding、Access Entry、profile，必要時撤信任錨，確認 API 拒絕該身分。清除私有 token、葉、key 和舊副本。葉到期或停用 profile 只阻止新 session，已簽發的 STS、EKS token 及 GitHub 安裝權杖各有獨立期限，須分開查回。GitHub 操作仍需撤銷後確認 401。
 - 換叢集或 namespace 前先凍結入口、排空並停止兩機與排程，確定舊目標不再續租。更換部署資料、預檢、啟用並重啟雙機。不可讓兩套選主任務同時接單。回退亦重驗舊目標並取新 token。寫入回執不明先查回，禁止自動重送。
+
+可由同一受管 PKI 分別提供兩個專用中繼 CA。每台只信任直接簽署該機的單一 CA，單張公開 PEM 須與該機註冊的錨和另路核對的摘要一致。不得將共用根或多張鏈交給 refresh。使用 [Roles Anywhere 支援的中繼錨](https://docs.aws.amazon.com/rolesanywhere/latest/userguide/getting-started.html)，並以 [OpenSSL 的部分鏈驗證](https://docs.openssl.org/3.0/man1/openssl-verification-options/) 固定鏈終點。鎖定簽發方、檢查撤銷與保管政策仍由部署方負責。
